@@ -6,6 +6,12 @@ in [docs/alpha1.md](docs/alpha1.md).
 
 ## Unreleased
 
+- **haecceity: malformed B-spline knots no longer stop the reader (For #947).**
+  - **Crash before:** an end knot repeated more than degree + 1 times stopped the whole read with a panic. So did some valid splines, whose domain ends inside the knot vector on a repeated knot; those are now evaluated.
+  - **Silently wrong before:** with other malformed knots (too many repeats at the start or in the middle, or knots that decrease), an edge was read as a curve that covers only a part of it. That also happened where a `TRIMMED_CURVE`, a `COMPOSITE_CURVE` or a swept surface uses such a spline.
+  - Now such an edge or face is unresolved, as with other geometry that can't be read: `unresolved_edges()` and `unresolved_faces()` list it, and `quiddity recognise` prints a warning. A closed edge on such a curve refuses the file with an error, as for other curves that can't be read.
+  - A knot repeated degree + 1 times in the middle is still read if the two poles there are one point, to 1e-6 mm.
+- **haecceity: some spline faces have their area again (For #952).** Since 0.7.4, some faces that cover a whole B-spline surface had no area, and their solid no volume, where an edge was stored backwards or with its knots over another range than the surface's. Where the usual measurement refuses such a face, the edge is now recognised as the surface's own side.
 - **haecceity: a face with a hole's loop that runs out along one edge and back is meshed.** Such a loop bounds no area, but the whole face was refused for it. Of 677 supplier parts, 91 had a mesh with an area more than 2% off; 12 do now.
 - **haecceity: damaged files no longer stop a mesh or a read for minutes, or panic it.**
   - A boundary of 10,000 points or more is put into the triangulation coarse to fine. In its own order it took a quadratic time: minutes for a damaged file's huge circle, and over 30 seconds for one sound part, now about 5. Smaller boundaries are inserted as before.
