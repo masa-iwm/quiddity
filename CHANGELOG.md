@@ -9,7 +9,7 @@ in [docs/alpha1.md](docs/alpha1.md).
 - **haecceity: a face with a hole's loop that runs out along one edge and back is meshed.** Such a loop bounds no area, but the whole face was refused for it. Of 677 supplier parts, 91 had a mesh with an area more than 2% off; 12 do now.
 - **haecceity: damaged files no longer stop a mesh or a read for minutes, or panic it.**
   - A boundary of 10,000 points or more is put into the triangulation coarse to fine. In its own order it took a quadratic time: minutes for a damaged file's huge circle, and over 30 seconds for one sound part, now about 5. Smaller boundaries are inserted as before.
-  - A face whose boundary runs back and forth across itself in that triangulation, or has a point without finite parameters, is refused. The first took ten seconds for each try, the second panicked.
+  - A face whose boundary runs back and forth across itself in that triangulation, has a point without finite parameters, or has more than 500,000 points is refused. The first took ten seconds for each try, the second panicked, the third took minutes.
   - A part whose faces have no finite box gives no point a verdict (`State::Unknown`) instead of following every ray past every edge.
 - **haecceity: `Part::mesh_for_display`** is `Part::mesh` without the exact area of the faces that do not converge, whose integration can take minutes on a damaged spline face.
 

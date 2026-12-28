@@ -84,6 +84,10 @@ const MAX_VERTICES: usize = 60_000;
 /// From how many points on a boundary polygon's are inserted coarse to fine, and not in their
 /// own order (see [`insertion_order`]).
 const COARSE_FIRST: usize = 10_000;
+/// The most points a face's boundary may have. Refinement goes over the whole triangulation many
+/// times, so its own bound ([`MAX_VERTICES`]) does not limit a boundary's share. A damaged file's
+/// cone had 5.4 million and took minutes; no face of 677 sound supplier parts has as many.
+const MAX_BOUNDARY: usize = 500_000;
 /// The most work putting a boundary's sides into the triangulation of its points may take: the
 /// sum over the sides of the cube of how many edges each crosses, which the time grows with in
 /// the worst case (about two seconds at this much, one side crossing 2,000). A damaged file's
@@ -4621,6 +4625,12 @@ impl<'a> Mesher<'a> {
         sphere: Option<SphereChart>,
         cone: Option<ConeChart>,
     ) -> Result<Self, String> {
+        let points = polygons.iter().map(Vec::len).sum::<usize>();
+        if points > MAX_BOUNDARY {
+            return Err(format!(
+                "its boundary has {points} points, too many to mesh"
+            ));
+        }
         let mut mesher = Mesher {
             surface,
             scale,
@@ -5754,6 +5764,10 @@ mod boundary_tests {
         points.push((0.0, -1.0));
         points.push((0.0, n as f64 + 1.0));
         assert!(new(&points).is_err_and(|why| why.contains("back and forth")));
+        let points: Vec<_> = (0..=MAX_BOUNDARY)
+            .map(|i| (i as f64, (i as f64).powi(2)))
+            .collect();
+        assert!(new(&points).is_err_and(|why| why.contains("500001 points")));
     }
 
     /// `x` moved by `n` units in the last place.
