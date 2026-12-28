@@ -88,6 +88,12 @@ const COARSE_FIRST: usize = 10_000;
 /// times, so its own bound ([`MAX_VERTICES`]) does not limit a boundary's share. A damaged file's
 /// cone had 5.4 million and took minutes; no face of 677 sound supplier parts has as many.
 const MAX_BOUNDARY: usize = 500_000;
+/// The most samples an edge of a meshed face may have. An edge is sampled the finer the larger it
+/// is, so one damaged number (a point, a radius or a control point at 1e7 mm or 1e300) gives an
+/// edge 90,000 to 430,000 samples, over which inverting them and triangulating their chords took
+/// minutes. An edge of 100 m with a small end stays below this; the most among 677 sound supplier
+/// parts is 8,193.
+const MAX_EDGE_SAMPLES: usize = 50_000;
 /// The most work putting a boundary's sides into the triangulation of its points may take: the
 /// sum over the sides of the cube of how many edges each crosses, which the time grows with in
 /// the worst case (about two seconds at this much, one side crossing 2,000). A damaged file's
@@ -1450,6 +1456,16 @@ impl<'a> PartMesher<'a> {
         if let Surface::Other { kind } = &f.surface {
             return Err(format!("its surface ({kind}) did not resolve"));
         }
+        // Before anything that inverts the samples or takes a finer set of them.
+        for e in part.face_edges(face) {
+            let samples = part.edges[e].samples.len();
+            if samples > MAX_EDGE_SAMPLES {
+                return Err(format!(
+                    "its edge {e} has {samples} samples, over the {MAX_EDGE_SAMPLES} a face is \
+                     meshed with: a coordinate or radius of it is out of proportion"
+                ));
+            }
+        }
         let sheet = Sheet::new(&f.surface);
         let selected = |edge| self.selected_edge(edge);
         let has_selected = f
@@ -1815,6 +1831,9 @@ impl<'a> PartMesher<'a> {
         let part = self.part;
         let edges = part.face_edges(face);
         self.setup(face);
+        if let Some(Err(why)) = &self.setups[face] {
+            return Err(why.clone());
+        }
         for &e in &edges {
             self.plan(e, level(e));
         }
@@ -1845,9 +1864,10 @@ impl<'a> PartMesher<'a> {
         {
             return Err(FOLDS_OVER.into());
         }
+        let mut places = BTreeMap::new();
         let splits = sides
             .into_iter()
-            .filter_map(|side| split_sample(part, &self.alias, &plans, &edges, side))
+            .filter_map(|side| split_sample(part, &self.alias, &plans, &edges, &mut places, side))
             .collect();
         Ok((mesh, splits, chords))
     }
@@ -2732,6 +2752,7 @@ fn split_sample(
     alias: &[usize],
     plans: &BTreeMap<usize, &Plan>,
     edges: &[usize],
+    places: &mut BTreeMap<usize, Vec<f64>>,
     side: [BoundaryPoint; 2],
 ) -> Option<(usize, usize)> {
     let ends = |e: usize| {
@@ -2771,18 +2792,22 @@ fn split_sample(
         _ => return None,
     };
     let plan = plans.get(&edge)?;
-    // Each plan point's place along the samples.
-    let mut place = vec![f64::NAN; plan.points.len()];
-    for (s, &at) in plan.at_sample.iter().enumerate() {
-        if let Some(i) = at {
-            place[i] = s as f64;
+    // Each plan point's place along the samples, found once per edge: a face can have as many
+    // sides to split as its edges have points.
+    let place = places.entry(edge).or_insert_with(|| {
+        let mut place = vec![f64::NAN; plan.points.len()];
+        for (s, &at) in plan.at_sample.iter().enumerate() {
+            if let Some(i) = at {
+                place[i] = s as f64;
+            }
         }
-    }
-    for (s, between) in plan.between.iter().enumerate() {
-        for &(i, t) in between {
-            place[i] = s as f64 + t;
+        for (s, between) in plan.between.iter().enumerate() {
+            for &(i, t) in between {
+                place[i] = s as f64 + t;
+            }
         }
-    }
+        place
+    });
     let (a, b) = (*place.get(low)?, *place.get(low + 1)?);
     let (first, last) = (a.floor() + 1.0, b.ceil() - 1.0);
     if first > last || first.is_nan() || last.is_nan() {

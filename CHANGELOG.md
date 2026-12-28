@@ -16,6 +16,7 @@ in [docs/alpha1.md](docs/alpha1.md).
 - **haecceity: damaged files no longer stop a mesh or a read for minutes, or panic it.**
   - A boundary of 10,000 points or more is put into the triangulation coarse to fine. In its own order it took a quadratic time: minutes for a damaged file's huge circle, and over 30 seconds for one sound part, now about 5. Smaller boundaries are inserted as before.
   - A face whose boundary runs back and forth across itself in that triangulation, has a point without finite parameters, or has more than 500,000 points is refused. The first took ten seconds for each try, the second panicked, the third took minutes.
+  - A face with an edge of more than 50,000 samples is refused before anything is made of them. One damaged point, radius or control point (1e7 or 1e300) gave an edge 90,000 to 430,000 samples, and its faces took over a minute. An edge of 100 m has about 35,000, and no edge of the 677 supplier parts has more than 8,193.
   - A part whose faces have no finite box gives no point a verdict (`State::Unknown`) instead of following every ray past every edge.
 - **haecceity: `Part::mesh_for_display`** is `Part::mesh` without the exact area of the faces that do not converge, whose integration can take minutes on a damaged spline face.
 

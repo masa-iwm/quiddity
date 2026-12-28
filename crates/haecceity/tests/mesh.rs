@@ -1161,6 +1161,58 @@ fn a_loop_out_along_one_edge_and_back_leaves_its_face_whole() {
     assert_eq!(sides, 2);
 }
 
+/// One damaged number makes an edge out of all proportion, sampled in hundreds of thousands of
+/// points: the faces on it are refused before anything is made of the samples, and the part's
+/// other faces are meshed.
+#[test]
+fn a_face_on_an_edge_out_of_proportion_is_refused_alone() {
+    let head = include_str!("fixtures/lemon-rims-from-tips.step");
+    let head = &head[..head.find("#21=").unwrap()];
+    // Two discs, one of radius 5 and one of radius `r`.
+    let discs = |r: &str| {
+        let mut file = head.to_owned();
+        for (n, r) in [(100, "5."), (200, r)] {
+            let id = |k: usize| format!("#{}", n + k);
+            let mut add = |k: usize, entity: String| file += &format!("{}={entity};\n", id(k));
+            add(1, "CARTESIAN_POINT('',(0.,0.,0.))".into());
+            add(2, "DIRECTION('',(0.,0.,1.))".into());
+            add(3, "DIRECTION('',(1.,0.,0.))".into());
+            add(
+                4,
+                format!("AXIS2_PLACEMENT_3D('',{},{},{})", id(1), id(2), id(3)),
+            );
+            add(5, format!("CIRCLE('',{},{r})", id(4)));
+            add(6, format!("CARTESIAN_POINT('',({r},0.,0.))"));
+            add(7, format!("VERTEX_POINT('',{})", id(6)));
+            add(
+                8,
+                format!("EDGE_CURVE('',{},{},{},.T.)", id(7), id(7), id(5)),
+            );
+            add(9, format!("ORIENTED_EDGE('',*,*,{},.T.)", id(8)));
+            add(10, format!("EDGE_LOOP('',({}))", id(9)));
+            add(11, format!("FACE_OUTER_BOUND('',{},.T.)", id(10)));
+            add(12, format!("PLANE('',{})", id(4)));
+            add(13, format!("ADVANCED_FACE('',({}),{},.T.)", id(11), id(12)));
+        }
+        file += "#21=OPEN_SHELL('',(#113,#213));\nENDSEC;\nEND-ISO-10303-21;\n";
+        let part = haecceity::read_step(file.as_bytes()).unwrap();
+        part.mesh(0.2, 0.5)
+    };
+    let area = |mesh: &Result<FaceMesh, MeshRefusal>, r: f64| {
+        let exact = std::f64::consts::PI * r * r;
+        (mesh.as_ref().unwrap().area() / exact - 1.0).abs()
+    };
+    // As large as a building, and still a face.
+    let meshes = discs("20000.");
+    assert!(area(&meshes[0], 5.0) < 0.05 && area(&meshes[1], 2e4) < 0.05);
+    for r in ["1.E7", "1.E300"] {
+        let meshes = discs(r);
+        assert!(area(&meshes[0], 5.0) < 0.05);
+        let why = &meshes[1].as_ref().unwrap_err().reason;
+        assert!(why.contains("out of proportion"), "radius {r}: {why}");
+    }
+}
+
 /// A hole whose first point is not inside the outer polygon as thinned is placed by another of
 /// its points (#506): parts/349d4f2a44971104's walls 1, 3, 5 and 7 hold a bore circle tangent to
 /// their outer loop, with its first point on that side. Each meshes with no folded triangle, its area
