@@ -63,7 +63,10 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::f64::consts::TAU;
 
 use spade::handles::{FixedUndirectedEdgeHandle, FixedVertexHandle};
-use spade::{ConstrainedDelaunayTriangulation, HasPosition, InsertionError, Point2, Triangulation};
+use spade::{
+    ConstrainedDelaunayTriangulation, HasPosition, InsertionError, Intersection,
+    LineIntersectionIterator, Point2, Triangulation,
+};
 
 use super::brep::Part;
 use super::geom::{self, Surface, V3};
@@ -78,6 +81,15 @@ const MAX_ROUNDS: usize = 40;
 /// single face can take (a large freeform face at a fine deflection). A face stopped by it is
 /// still meshed, coarser than asked, and says so ([`FaceMesh::converged`]).
 const MAX_VERTICES: usize = 60_000;
+/// From how many points on a boundary polygon's are inserted coarse to fine, and not in their
+/// own order (see [`insertion_order`]).
+const COARSE_FIRST: usize = 10_000;
+/// The most work putting a boundary's sides into the triangulation of its points may take: the
+/// sum over the sides of the cube of how many edges each crosses, which the time grows with in
+/// the worst case (about two seconds at this much, one side crossing 2,000). A damaged file's
+/// sides crossed thousands and took ten seconds each; none of 677 sound supplier parts has a
+/// meshed face with a side crossing 300.
+const MAX_CROSSING_WORK: u64 = 8_000_000_000;
 /// Why a face is refused when [`MAX_VERTICES`] stops its refinement while the surface still
 /// lies more than [`FAR_OFF`] deflections from its mesh: no mesh of it is kept (see
 /// `Mesher::refine`).
@@ -318,10 +330,33 @@ impl Part {
     /// stood on is first divided at an edge sample inside it, in both its faces, and the faces
     /// meshed again (unless that makes either face's boundary cross itself).
     pub fn mesh(&self, deflection: f64, angular: f64) -> Vec<Result<FaceMesh, MeshRefusal>> {
+        self.mesh_measured(deflection, angular, true)
+    }
+
+    /// [`Part::mesh`] for drawing: a face whose refinement stops short of the deflections is kept
+    /// or refused by the triangles left out of its mesh alone, not also by its exact area, whose
+    /// integration can take minutes on a damaged file's spline face. A face not converged
+    /// ([`FaceMesh::converged`]) may so cover its surface more than once; all others are as
+    /// [`Part::mesh`] gives them.
+    pub fn mesh_for_display(
+        &self,
+        deflection: f64,
+        angular: f64,
+    ) -> Vec<Result<FaceMesh, MeshRefusal>> {
+        self.mesh_measured(deflection, angular, false)
+    }
+
+    fn mesh_measured(
+        &self,
+        deflection: f64,
+        angular: f64,
+        measured: bool,
+    ) -> Vec<Result<FaceMesh, MeshRefusal>> {
         let mut mesher = match PartMesher::new(self, deflection, angular) {
             Ok(m) => m,
             Err(refusal) => return vec![Err(refusal); self.faces.len()],
         };
+        mesher.measured = measured;
         loop {
             let meshes = mesher.mesh();
             // A face whose refinement stalled (see `stalled`) is refused whatever its edges.
@@ -1186,6 +1221,8 @@ struct PartMesher<'a> {
     /// Per vertex of the part, the first vertex at the same point: two loops touching at a
     /// point each with its own vertex there meet at one mesh vertex.
     alias: Vec<usize>,
+    /// Whether a face that did not converge is held to its exact area too.
+    measured: bool,
 }
 
 impl<'a> PartMesher<'a> {
@@ -1216,6 +1253,7 @@ impl<'a> PartMesher<'a> {
             forced: BTreeMap::new(),
             given_up: std::collections::BTreeSet::new(),
             alias: vertex_alias(part),
+            measured: true,
         })
     }
 
@@ -1794,6 +1832,15 @@ impl<'a> PartMesher<'a> {
             self.deflection,
             self.angular,
         )?;
+        // The exact area is integrated only for a face that did not converge (few do).
+        if self.measured
+            && !mesh.converged
+            && part
+                .net_face_terms(face)
+                .is_some_and(|[exact, ..]| exact > 0.0 && mesh.area() > (1.0 + OVER_COVER) * exact)
+        {
+            return Err(FOLDS_OVER.into());
+        }
         let splits = sides
             .into_iter()
             .filter_map(|side| split_sample(part, &self.alias, &plans, &edges, side))
@@ -2198,7 +2245,7 @@ fn triangulate_face(
         }
         _ => None,
     };
-    for polygon in &mut polygons {
+    for (index, polygon) in polygons.iter_mut().enumerate() {
         // A vertex's two uses along a collapsed side are one point but where the side left
         // would jump across the face (#634), or they are a whole turn apart round it (#632):
         // elsewhere, as before, the second is dropped.
@@ -2218,7 +2265,10 @@ fn triangulate_face(
             }
         }
         dedup_consecutive(polygon, &along);
-        if polygon.len() < 3 {
+        // A hole that runs out along one edge and back (a slit), or one smaller than the
+        // deflection, comes down to a side walked both ways or to a point: it bounds no area,
+        // and the face lies on both its sides (see `Mesher::odd_constraints`).
+        if polygon.is_empty() || (index == 0 && polygon.len() < 3) {
             return Err("a boundary polygon collapses to fewer than three points".into());
         }
         // Each side, a straight line in parameter space, must lie along the boundary in space.
@@ -2398,12 +2448,7 @@ fn triangulate_face(
     mesh.converged = converged;
     if !converged {
         let (kept, folded) = (mesh.area(), mesh.folded_dropped.1);
-        // The exact area is integrated only for a face that did not converge (few do).
-        if folded > FOLDED_SHARE * (kept + folded)
-            || part
-                .net_face_terms(face)
-                .is_some_and(|[exact, ..]| exact > 0.0 && kept > (1.0 + OVER_COVER) * exact)
-        {
+        if folded > FOLDED_SHARE * (kept + folded) {
             return Err(FOLDS_OVER.into());
         }
     }
@@ -4520,6 +4565,26 @@ fn mesh_sample(
     point
 }
 
+/// The order to insert the `n` points of a boundary polygon into the triangulation in. One after
+/// another round a convex curve, each point lies outside the hull of those before it and can see
+/// or flip a number of triangles that grows with them: a quadratic time, hours for a damaged
+/// file's huge circle and half a minute for a sound part's fine thread. From [`COARSE_FIRST`]
+/// points on, every 2^k-th point comes first, then those halfway between them, and so on: each
+/// point then falls beside its two neighbours of the level before and changes a few triangles.
+/// Both orders give the same triangulation but where points tie, so a smaller polygon keeps its
+/// own.
+fn insertion_order(n: usize) -> impl Iterator<Item = usize> {
+    let coarsest = if n < COARSE_FIRST {
+        1
+    } else {
+        n.next_power_of_two() / 2
+    };
+    let finer = std::iter::successors(Some(coarsest / 2), |step| Some(step / 2))
+        .take_while(|&step| step > 0)
+        .flat_map(move |step| (step..n).step_by(2 * step));
+    (0..n).step_by(coarsest).chain(finer)
+}
+
 struct Mesher<'a> {
     surface: Sheet<'a>,
     scale: (f64, f64),
@@ -4605,9 +4670,11 @@ impl<'a> Mesher<'a> {
         // not needed to construct a planar triangulation position.
         let plane_normal =
             matches!(surface.surface, Surface::Plane { .. }).then(|| surface.normal(0.0, 0.0));
+        let mut crossing_work = 0_u64;
         for polygon in polygons {
-            let mut handles = Vec::with_capacity(polygon.len());
-            for b in polygon {
+            let mut handles = vec![None; polygon.len()];
+            for i in insertion_order(polygon.len()) {
+                let b = &polygon[i];
                 let mut node = if let Some(normal) = plane_normal {
                     let flush = |x: f64| if x.abs() < 1e-30 { 0.0 } else { x };
                     Node {
@@ -4632,13 +4699,11 @@ impl<'a> Mesher<'a> {
                     node.position = cone.project(b.uv);
                 }
                 let position = [node.position.x, node.position.y];
+                if !position.iter().all(|x| x.is_finite()) {
+                    return Err("a boundary point has no finite parameters".into());
+                }
                 let key = position.map(|x| if x == 0. { 0 } else { x.to_bits() });
-                let existing = if position.iter().all(|x| x.is_finite()) {
-                    inserted.get(&key).copied()
-                } else {
-                    mesher.cdt.locate_vertex(node.position).map(|v| v.fix())
-                };
-                if let Some(existing) = existing {
+                if let Some(&existing) = inserted.get(&key) {
                     let existing = mesher.cdt.vertex(existing);
                     let data = existing.data();
                     // Two loops touching at a point (each with its own vertex there) meet at
@@ -4649,19 +4714,29 @@ impl<'a> Mesher<'a> {
                     if data.key != node.key && !touching {
                         return Err(CROSSES.into());
                     }
-                    handles.push(existing.fix());
+                    handles[i] = Some(existing.fix());
                     continue;
                 }
                 let handle = mesher
                     .insert(node)
                     .map_err(|e| format!("a boundary point cannot be triangulated ({e:?})"))?;
                 inserted.insert(key, handle);
-                handles.push(handle);
+                handles[i] = Some(handle);
             }
+            let handles: Vec<_> = handles.into_iter().flatten().collect();
             for i in 0..handles.len() {
                 let (a, b) = (handles[i], handles[(i + 1) % handles.len()]);
                 if a == b {
                     continue;
+                }
+                if mesher.cdt.num_vertices() >= COARSE_FIRST {
+                    let crossed = LineIntersectionIterator::new_from_handles(&mesher.cdt, a, b)
+                        .filter(|x| matches!(x, Intersection::EdgeIntersection(_)))
+                        .count() as u64;
+                    crossing_work += crossed.pow(3);
+                    if crossing_work > MAX_CROSSING_WORK {
+                        return Err("its boundary runs back and forth across itself".into());
+                    }
                 }
                 let edges = mesher.cdt.try_add_constraint(a, b);
                 if edges.is_empty() {
@@ -5615,6 +5690,70 @@ mod boundary_tests {
                 mesh.area()
             );
         }
+    }
+
+    #[test]
+    fn a_large_boundary_is_inserted_coarse_to_fine() {
+        for n in [
+            0,
+            1,
+            2,
+            COARSE_FIRST - 1,
+            COARSE_FIRST,
+            1 << 14,
+            (1 << 14) + 1,
+        ] {
+            let mut order: Vec<_> = insertion_order(n).collect();
+            assert_eq!(order.is_sorted(), n < COARSE_FIRST, "{n}");
+            order.sort_unstable();
+            assert!(order.into_iter().eq(0..n), "{n}");
+        }
+        // A disc with a round hole: in their own order the points took a quadratic time.
+        let surface = plane();
+        let n = 1 << 17;
+        let circle = |radius: f64, first_key: usize| {
+            let points: Vec<_> = (0..n)
+                .map(|i| {
+                    let (y, x) = (TAU * i as f64 / n as f64).sin_cos();
+                    (radius * x, radius * y)
+                })
+                .collect();
+            polygon(&points, first_key)
+        };
+        let polygons = [circle(2.0, 0), circle(1.0, n)];
+        let mesher =
+            Mesher::new(Sheet::new(&surface), (1., 1.), &polygons, 0.01, None, None).unwrap();
+        assert_eq!(mesher.cdt.num_vertices(), 2 * n);
+        assert_eq!(mesher.odd_constraints.len(), 2 * n);
+        let (mesh, _, _) = mesher.finish(false, 0.01);
+        assert!((mesh.area() - 3.0 * TAU / 2.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn a_boundary_without_finite_parameters_or_across_itself_is_refused() {
+        let surface = plane();
+        let new = |points: &[(f64, f64)]| {
+            Mesher::new(
+                Sheet::new(&surface),
+                (1., 1.),
+                &[polygon(points, 0)],
+                0.01,
+                None,
+                None,
+            )
+            .map(|_| ())
+        };
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert!(new(&[(0., 0.), (1., 0.), (1., bad), (0., 1.)]).is_err());
+            assert!(new(&[(bad, 0.), (1., 0.), (1., 1.)]).is_err());
+        }
+        // Up one side of a strip in many steps, down the other, and back between the two.
+        let n = COARSE_FIRST;
+        let mut points: Vec<_> = (0..n).map(|i| (1.0, i as f64)).collect();
+        points.extend((0..n).rev().map(|i| (-1.0, i as f64 + 0.5)));
+        points.push((0.0, -1.0));
+        points.push((0.0, n as f64 + 1.0));
+        assert!(new(&points).is_err_and(|why| why.contains("back and forth")));
     }
 
     /// `x` moved by `n` units in the last place.

@@ -152,6 +152,11 @@ impl<'a> Classifier<'a> {
             }
             return state;
         }
+        // A damaged file's faces can have no finite box. The tolerances follow its size, so every
+        // point would be near every edge, and no ray would tell anything.
+        if !self.reach.is_finite() && !self.rays.faces.is_empty() {
+            return State::Unknown;
+        }
         if self.on_boundary(p) {
             return State::On;
         }
@@ -317,6 +322,19 @@ mod tests {
 
     thread_local! {
         pub(super) static BOX_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// One radius of 1e300 mm took a damaged file's reading half a minute, every ray looking at
+    /// the whole of every edge.
+    #[test]
+    fn a_part_without_a_finite_box_has_no_verdicts() {
+        let text = include_str!("../tests/fixtures/cylinder_intersection.step");
+        let part = crate::read_step(text.as_bytes()).unwrap();
+        let mut classifier = Classifier::new(&part);
+        assert_ne!(classifier.classify([1e3; 3]), State::Unknown);
+        classifier.reach = f64::INFINITY;
+        classifier.members = Some(Box::default());
+        assert_eq!(classifier.classify([1e3; 3]), State::Unknown);
     }
 
     #[test]

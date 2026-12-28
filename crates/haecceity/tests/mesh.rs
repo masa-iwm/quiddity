@@ -267,6 +267,16 @@ fn an_edge_from_a_sphere_pole_is_kept_to_the_pole_window() {
     assert_eq!(haecceity::mesh::open_edges(&meshes), vec![0; meshes.len()]);
 }
 
+/// A mesh for drawing is the part's mesh wherever every face converges.
+#[test]
+fn a_mesh_for_display_is_the_parts_mesh_where_faces_converge() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/sphere_cut_through_pole.step");
+    let part = read_step_file(&path).unwrap();
+    let d = deflection(&part);
+    assert_eq!(part.mesh_for_display(d, ANGULAR), part.mesh(d, ANGULAR));
+}
+
 /// A face whose refinement converges but whose triangles left out folded still cover more than
 /// 2% of its meshed area is refused, as one that stops short is (#717): the B-spline crease
 /// folded 5° from itself leaves out 3.3% of it.
@@ -1084,6 +1094,71 @@ fn fixture_faces_mesh_watertight_alone_as_in_the_part() {
     let refusal = part.triangulate(0, 0.0, ANGULAR).unwrap_err();
     assert_eq!(refusal.reason, "deflection 0 is not a positive length");
     assert!(part.mesh(f64::NAN, ANGULAR).iter().all(|m| m.is_err()));
+}
+
+/// A hole's loop that runs out along one edge and back bounds no area: supplier files have such
+/// a loop on otherwise ordinary faces, and the face was refused for it. It meshes with its whole
+/// area, the edge among its triangles' sides.
+#[test]
+fn a_loop_out_along_one_edge_and_back_leaves_its_face_whole() {
+    let head = include_str!("fixtures/lemon-rims-from-tips.step");
+    let mut file = head[..head.find("#21=").unwrap()].to_owned();
+    let mut next = 100;
+    let mut add = |entity: String| {
+        next += 1;
+        file += &format!("#{next}={entity};\n");
+        next
+    };
+    let corners = [
+        (0., 0.),
+        (10., 0.),
+        (10., 10.),
+        (0., 10.),
+        (3., 5.),
+        (7., 5.),
+    ];
+    let points =
+        corners.map(|(x, y): (f64, f64)| add(format!("CARTESIAN_POINT('',({x:?},{y:?},0.))")));
+    let vertices = points.map(|p| add(format!("VERTEX_POINT('',#{p})")));
+    let mut edge = |a: usize, b: usize| {
+        let (dx, dy) = (corners[b].0 - corners[a].0, corners[b].1 - corners[a].1);
+        let way = add(format!("DIRECTION('',({dx:?},{dy:?},0.))"));
+        let way = add(format!("VECTOR('',#{way},1.)"));
+        let line = add(format!("LINE('',#{},#{way})", points[a]));
+        add(format!(
+            "EDGE_CURVE('',#{},#{},#{line},.T.)",
+            vertices[a], vertices[b]
+        ))
+    };
+    let square = [(0, 1), (1, 2), (2, 3), (3, 0)].map(|(a, b)| (edge(a, b), 'T'));
+    let slit = edge(4, 5);
+    let mut bound = |kind: &str, uses: &[(usize, char)]| {
+        let uses: Vec<_> = uses
+            .iter()
+            .map(|(e, sense)| format!("#{}", add(format!("ORIENTED_EDGE('',*,*,#{e},.{sense}.)"))))
+            .collect();
+        let edges = add(format!("EDGE_LOOP('',({}))", uses.join(",")));
+        add(format!("{kind}('',#{edges},.T.)"))
+    };
+    let outer = bound("FACE_OUTER_BOUND", &square);
+    let hole = bound("FACE_BOUND", &[(slit, 'T'), (slit, 'F')]);
+    let z = add("DIRECTION('',(0.,0.,1.))".into());
+    let x = add("DIRECTION('',(1.,0.,0.))".into());
+    let frame = add(format!("AXIS2_PLACEMENT_3D('',#{},#{z},#{x})", points[0]));
+    let plane = add(format!("PLANE('',#{frame})"));
+    let face = add(format!("ADVANCED_FACE('',(#{outer},#{hole}),#{plane},.T.)"));
+    file += &format!("#21=OPEN_SHELL('',(#{face}));\nENDSEC;\nEND-ISO-10303-21;\n");
+    let part = haecceity::read_step(file.as_bytes()).unwrap();
+    let mesh = part.mesh(0.2, 0.5).remove(0).unwrap();
+    assert!((mesh.area() - 100.0).abs() < 1e-9, "{}", mesh.area());
+    let on_slit = |k: usize| mesh.points[k][1] == 5.0 && (3.0..=7.0).contains(&mesh.points[k][0]);
+    let sides = mesh
+        .triangles
+        .iter()
+        .flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])])
+        .filter(|&(a, b)| on_slit(a) && on_slit(b))
+        .count();
+    assert_eq!(sides, 2);
 }
 
 /// A hole whose first point is not inside the outer polygon as thinned is placed by another of
