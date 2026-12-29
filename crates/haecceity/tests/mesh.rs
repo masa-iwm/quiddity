@@ -1161,6 +1161,137 @@ fn a_loop_out_along_one_edge_and_back_leaves_its_face_whole() {
     assert_eq!(sides, 2);
 }
 
+/// The mesh of the one face `entities` define as #140, in an open shell; their numbers are from
+/// 100 on.
+fn mesh_of_face(entities: &[&str]) -> (haecceity::Part, FaceMesh) {
+    let head = include_str!("fixtures/lemon-rims-from-tips.step");
+    let mut file = head[..head.find("#21=").unwrap()].to_owned();
+    for entity in entities {
+        file += entity;
+        file += ";\n";
+    }
+    file += "#21=OPEN_SHELL('',(#140));\nENDSEC;\nEND-ISO-10303-21;\n";
+    let part = haecceity::read_step(file.as_bytes()).unwrap();
+    let mesh = part.mesh(0.01, 0.2).remove(0).unwrap();
+    (part, mesh)
+}
+
+/// A drill point written as a B-spline surface, profile first: closed in v, its tip a side of
+/// constant u. Its one rim runs round v, and the face was refused for it.
+#[test]
+fn a_spline_cone_written_profile_first_is_meshed_to_its_tip() {
+    // A cone of height 2 down from a rim of radius 3, as four rational quadratic arcs.
+    let arc = [
+        (3, 0),
+        (3, 3),
+        (0, 3),
+        (-3, 3),
+        (-3, 0),
+        (-3, -3),
+        (0, -3),
+        (3, -3),
+        (3, 0),
+    ];
+    let mut points = Vec::new();
+    for (k, (x, y)) in arc.iter().enumerate() {
+        points.push(format!("#{}=CARTESIAN_POINT('',({x}.,{y}.,0.))", 150 + k));
+        points.push(format!("#{}=CARTESIAN_POINT('',(0.,0.,-2.))", 160 + k));
+    }
+    let row = |from: usize| {
+        (0..9)
+            .map(|k| format!("#{}", from + k))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let weights = [0, 1, 0, 1, 0, 1, 0, 1, 0]
+        .map(|odd| ["1.", "0.7071067811865476"][odd])
+        .join(",");
+    // The tip at the high end of u and at the low end: the rim's sense says which side it is.
+    for (rows, sense, knots) in [
+        ([row(150), row(160)], ".T.", "(0.,1.)"),
+        ([row(160), row(150)], ".F.", "(-1.,0.)"),
+    ] {
+        let surface = format!(
+            "#130=(BOUNDED_SURFACE()B_SPLINE_SURFACE(1,2,(({}),({})),.UNSPECIFIED.,.F.,.T.,.U.)\
+             B_SPLINE_SURFACE_WITH_KNOTS((2,2),(3,2,2,2,3),{knots},(0.,1.,2.,3.,4.),\
+             .UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()\
+             RATIONAL_B_SPLINE_SURFACE((({weights}),({weights})))\
+             REPRESENTATION_ITEM('')SURFACE())",
+            rows[0], rows[1]
+        );
+        let face = format!("#140=ADVANCED_FACE('',(#120),#130,{sense})");
+        let mut entities: Vec<&str> = points.iter().map(String::as_str).collect();
+        entities.extend([
+            "#100=CARTESIAN_POINT('',(0.,0.,0.))",
+            "#101=DIRECTION('',(0.,0.,1.))",
+            "#102=DIRECTION('',(1.,0.,0.))",
+            "#103=AXIS2_PLACEMENT_3D('',#100,#101,#102)",
+            "#104=CIRCLE('',#103,3.)",
+            "#105=VERTEX_POINT('',#150)",
+            "#106=EDGE_CURVE('',#105,#105,#104,.T.)",
+            "#107=ORIENTED_EDGE('',*,*,#106,.F.)",
+            "#108=EDGE_LOOP('',(#107))",
+            "#120=FACE_OUTER_BOUND('',#108,.T.)",
+            &surface,
+            &face,
+        ]);
+        let (_, mesh) = mesh_of_face(&entities);
+        let exact = std::f64::consts::PI * 3.0 * 13f64.sqrt();
+        let area = mesh.area();
+        assert!((area / exact - 1.0).abs() < 0.01, "{area} for {exact}");
+        let lowest = mesh.points.iter().map(|p| p[2]).fold(0.0, f64::min);
+        assert!((lowest + 2.0).abs() < 1e-9, "the tip is at {lowest}");
+    }
+}
+
+/// A sphere's face between two loops round its axis that are not both circles about it (a ball
+/// round a screwdriver's recess): the band between them, and not two overlapping caps.
+#[test]
+fn a_sphere_between_a_circle_and_a_tilted_one_is_meshed_as_a_band() {
+    // On a sphere of radius 5: a circle about the axis at z = 1.4, and above it one of radius 3
+    // in a plane 4 from the centre that leans from the first's.
+    for (upper, lower) in [("#127", "#117"), ("#117", "#127")] {
+        let face = format!("#140=ADVANCED_FACE('',({upper},{lower}),#130,.T.)");
+        let entities = [
+            "#100=CARTESIAN_POINT('',(0.,0.,0.))",
+            "#101=DIRECTION('',(0.,0.,1.))",
+            "#102=DIRECTION('',(1.,0.,0.))",
+            "#103=AXIS2_PLACEMENT_3D('',#100,#101,#102)",
+            "#130=SPHERICAL_SURFACE('',#103,5.)",
+            "#110=CARTESIAN_POINT('',(0.,0.,1.4))",
+            "#111=AXIS2_PLACEMENT_3D('',#110,#101,#102)",
+            "#112=CIRCLE('',#111,4.8)",
+            "#113=CARTESIAN_POINT('',(4.8,0.,1.4))",
+            "#114=VERTEX_POINT('',#113)",
+            "#115=EDGE_CURVE('',#114,#114,#112,.T.)",
+            "#116=ORIENTED_EDGE('',*,*,#115,.T.)",
+            "#118=EDGE_LOOP('',(#116))",
+            "#117=FACE_BOUND('',#118,.T.)",
+            "#120=CARTESIAN_POINT('',(1.12,0.,3.84))",
+            "#121=DIRECTION('',(0.28,0.,0.96))",
+            "#122=DIRECTION('',(0.96,0.,-0.28))",
+            "#123=AXIS2_PLACEMENT_3D('',#120,#121,#122)",
+            "#124=CIRCLE('',#123,3.)",
+            "#125=CARTESIAN_POINT('',(4.,0.,3.))",
+            "#126=VERTEX_POINT('',#125)",
+            "#128=EDGE_CURVE('',#126,#126,#124,.T.)",
+            "#129=ORIENTED_EDGE('',*,*,#128,.F.)",
+            "#131=EDGE_LOOP('',(#129))",
+            "#127=FACE_BOUND('',#131,.T.)",
+            &face,
+        ];
+        let (part, mesh) = mesh_of_face(&entities);
+        // Up to the plane z = 1.4 and the plane 4 from the centre, caps of height 3.6 and 1.
+        let exact = std::f64::consts::TAU * 5.0 * (3.6 - 1.0);
+        let area = mesh.area();
+        assert!((area / exact - 1.0).abs() < 0.01, "{area} for {exact}");
+        let moments = part.face_moments(0).unwrap().area;
+        assert!((moments / exact - 1.0).abs() < 1e-6, "{moments}");
+        let inside = |p: &V3| p[2] > 1.4 - 1e-6 && 0.28 * p[0] + 0.96 * p[2] < 4.0 + 1e-6;
+        assert!(mesh.points.iter().all(inside));
+    }
+}
+
 /// One damaged number makes an edge out of all proportion, sampled in hundreds of thousands of
 /// points: the faces on it are refused before anything is made of the samples, and the part's
 /// other faces are meshed.

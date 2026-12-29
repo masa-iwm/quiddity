@@ -903,6 +903,8 @@ impl Part {
             .filter(|_| f.surface.chart().is_some())
             .map(|_| self.face_closed_spans(face))
             .filter(|(u, v)| u.is_finite() || v.is_finite());
+        // Per loop closed through a pole, how many of its points come before that, and how.
+        let mut closings: Vec<(usize, usize, Closing)> = Vec::new();
         for (li, lp) in f.loops.iter().enumerate() {
             if let Some(apex) = lp.vertex {
                 // A degenerate loop: the whole periodic u line at the apex's v (one entry per
@@ -1182,7 +1184,10 @@ impl Part {
             // A zone's two circles each run once round, the band between them (as its domain
             // reads it): closed through a pole, each would bound a cap instead (#623).
             if self.sphere_zone(face).is_none() {
-                close_through_pole(&f.surface, &mut pts, f.reversed);
+                let open = pts.len();
+                if let Some(side) = close_through_pole(&f.surface, &mut pts, f.reversed) {
+                    closings.push((li, open, side));
+                }
             }
             let (anchors, sources) = if let Some(placed) = placed {
                 let ends: Vec<usize> = firsts
@@ -1237,6 +1242,25 @@ impl Part {
             && check.crosses(boundary, self, &f.surface, tolerance, mesh)
         {
             return None;
+        }
+        // Two loops that run once round a sphere, each with the other on its face's side, bound
+        // the band between them, as a zone's two circles do: closed through opposite poles, they
+        // would be two caps that overlap in that band (a ball round a screwdriver's recess).
+        if let &[
+            (a, open_a, Closing::Beside(side_a)),
+            (b, open_b, Closing::Beside(side_b)),
+        ] = closings.as_slice()
+            && side_a != side_b
+        {
+            let mean = |i: usize, n: usize| {
+                loops[i].points[..n].iter().map(|p| p.1).sum::<f64>() / n as f64
+            };
+            if (mean(a, open_a) < mean(b, open_b)) == (side_a > side_b) {
+                for (i, open) in [(a, open_a), (b, open_b)] {
+                    loops[i].points.truncate(open);
+                    loops[i].sources.truncate(open);
+                }
+            }
         }
         Some(loops)
     }
@@ -2024,13 +2048,17 @@ pub(super) fn touches_singular_point(surface: &Surface, domain: &FaceDomain, v: 
 /// pole's parameter line so that it bounds a region. The pole is the one it reaches along a
 /// seam if any; otherwise the one on the face's side of it (the left of a loop running +u on a
 /// forward face is +v, the north pole).
-fn close_through_pole(surface: &Surface, pts: &mut Vec<(f64, f64)>, reversed: bool) {
+fn close_through_pole(
+    surface: &Surface,
+    pts: &mut Vec<(f64, f64)>,
+    reversed: bool,
+) -> Option<Closing> {
     if !matches!(surface, Surface::Sphere { .. }) || pts.len() < 2 {
-        return;
+        return None;
     }
     let (first, last) = (pts[0], pts[pts.len() - 1]);
     if (last.0 - first.0).abs() < std::f64::consts::PI {
-        return;
+        return None;
     }
     let half = std::f64::consts::FRAC_PI_2;
     let touched = pts
@@ -2044,6 +2072,18 @@ fn close_through_pole(surface: &Surface, pts: &mut Vec<(f64, f64)>, reversed: bo
     };
     pts.extend(periodic_line(last.0, first.0, pole));
     pts.push(first);
+    Some(match touched {
+        Some(_) => Closing::Reached,
+        None => Closing::Beside(pole),
+    })
+}
+
+/// How a loop round a sphere was closed ([`close_through_pole`]): along the pole it reaches, or
+/// along the one at this v, on the face's side of it.
+#[derive(Clone, Copy)]
+enum Closing {
+    Reached,
+    Beside(f64),
 }
 
 /// A B-spline face closed in u but not in v (a spline sphere), bounded by a single loop running
