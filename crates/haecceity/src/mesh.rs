@@ -1481,7 +1481,7 @@ impl<'a> PartMesher<'a> {
         .ok_or("its boundary has no parameter-space loops")?;
         let mut loops = Vec::with_capacity(raw.len());
         let mut uv = SampleUvs::default();
-        let mut winding_u = 0;
+        let (mut winding_u, mut winding_v) = (0, 0);
         // Plane scaling is constant and never reads this point buffer.
         let needs_scale_points = !matches!(sheet.surface, Surface::Plane { .. });
         let mut box_points: Vec<(f64, f64)> = Vec::with_capacity(if needs_scale_points {
@@ -1522,6 +1522,10 @@ impl<'a> PartMesher<'a> {
                 && sheet.period[0].is_some_and(|p| (b.0 - a.0).abs() > 0.5 * p)
             {
                 winding_u += 1;
+            } else if let (Some(a), Some(b)) = (points.first(), points.last())
+                && sheet.period[1].is_some_and(|p| (b.1 - a.1).abs() > 0.5 * p)
+            {
+                winding_v += 1;
             }
             for (e, sample) in straying(self, face, li, &sheet, lp, &points) {
                 uv.remove(e, sample);
@@ -1543,9 +1547,16 @@ impl<'a> PartMesher<'a> {
         // (`triangulate_face`), which the face reaches.
         if winding_u == 1
             && let [points] = loops.as_slice()
-            && let Some(v) = collapsed_closing(&sheet, points, f.reversed)
+            && let Some(v) = collapsed_closing(&sheet, points, f.reversed, 0)
         {
             box_points.push((points[0].0, v));
+        }
+        // And one running round v along a collapsed side of constant u.
+        if winding_v == 1
+            && let [points] = loops.as_slice()
+            && let Some(u) = collapsed_closing(&sheet, points, f.reversed, 1)
+        {
+            box_points.push((u, points[0].1));
         }
         // A whole sphere bounded by one vertex loop at a pole reaches the other pole too.
         if let Some(v) = other_pole(f, &loops) {
@@ -2131,7 +2142,7 @@ fn triangulate_face(
                 .any(|&v| on_line(&first, v) && on_line(&last, v));
         if round(du, 0) && !round(dv, 1) && !pole_closed {
             if raw.len() == 1
-                && let Some(v) = collapsed_closing(&sheet, points, f.reversed)
+                && let Some(v) = collapsed_closing(&sheet, points, f.reversed, 0)
             {
                 // A B-spline cap's one loop running once round u is closed along the side
                 // collapsed to its point, as a sphere's is through its pole (#633). The run ends
@@ -2153,6 +2164,24 @@ fn triangulate_face(
             }
             winding_u.push(nodes);
         } else if round(dv, 1) && !round(du, 0) {
+            // The same cap written profile first runs round v, and closes along a side of
+            // constant u.
+            if raw.len() == 1
+                && let Some(u) = collapsed_closing(&sheet, points, f.reversed, 1)
+            {
+                let mut nodes = nodes;
+                let (a, b) = (last.uv.1, first.uv.1);
+                nodes.extend((0..=64).map(|i| {
+                    let v = if i == 64 {
+                        b
+                    } else {
+                        a + (b - a) * i as f64 / 64.0
+                    };
+                    poles.node((u, v))
+                }));
+                closed.push(nodes);
+                continue;
+            }
             winding_v.push(nodes);
         } else {
             if (round(du, 0) && !pole_closed) || round(dv, 1) {
@@ -2821,8 +2850,9 @@ fn split_sample(
 /// pole, the part's vertex there if its edges have one.
 struct Poles<'a> {
     sheet: Sheet<'a>,
-    /// Per singular line found: its v, its key and its point.
-    lines: Vec<(f64, Key, V3)>,
+    /// Per singular line found: whether it is one of constant u (`collapsed_columns`) and not of
+    /// constant v, its place, its key and its point.
+    lines: Vec<(bool, f64, Key, V3)>,
 }
 
 /// The part's vertex (its alias) the face takes as its pole at `pole`, and its point: of the
@@ -2872,6 +2902,24 @@ fn collapsed_lines(sheet: &Sheet<'_>) -> Vec<(f64, V3)> {
         .into_iter()
         .flatten()
         .map(|v| (v, sheet.value(u0, v)))
+        .collect()
+}
+
+/// The sides of constant u of a B-spline surface closed in v alone that collapse to a point, and
+/// their points: [`collapsed_lines`] of a revolved surface written profile first.
+fn collapsed_columns(sheet: &Sheet<'_>) -> Vec<(f64, V3)> {
+    let Surface::Freeform { surface, .. } = sheet.surface else {
+        return Vec::new();
+    };
+    if sheet.period[0].is_some() || sheet.period[1].is_none() {
+        return Vec::new();
+    }
+    let (_, _, v0, _) = surface.domain();
+    crate::mass::collapsed_ends(sheet.surface)
+        .0
+        .into_iter()
+        .flatten()
+        .map(|u| (u, sheet.value(u, v0)))
         .collect()
 }
 
@@ -3118,14 +3166,24 @@ fn route_pole_nodes(
 /// The collapsed side (`collapsed_lines`) along which a loop running once round u closes: the
 /// one it starts and ends on, or else the one it reaches, or else the one on the face's side
 /// of it (the left of a loop running +u on a forward face is +v), as `close_through_pole` and
-/// `close_through_collapsed_side` choose.
-fn collapsed_closing(sheet: &Sheet<'_>, nodes: &[(f64, f64)], reversed: bool) -> Option<f64> {
+/// `close_through_collapsed_side` choose. For a loop running round v (`round` 1) it is the side
+/// of constant u (`collapsed_columns`), and the left of a loop running +v is -u.
+fn collapsed_closing(
+    sheet: &Sheet<'_>,
+    nodes: &[(f64, f64)],
+    reversed: bool,
+    round: usize,
+) -> Option<f64> {
     let Surface::Freeform { surface, .. } = sheet.surface else {
         return None;
     };
     let (first, last) = (nodes.first()?, nodes.last()?);
-    let lines = collapsed_lines(sheet);
-    let on = |n: &(f64, f64), v: f64| (n.1 - v).abs() <= 1e-9;
+    let lines = if round == 0 {
+        collapsed_lines(sheet)
+    } else {
+        collapsed_columns(sheet)
+    };
+    let on = |n: &(f64, f64), at: f64| (if round == 0 { n.1 } else { n.0 } - at).abs() <= 1e-9;
     if let Some(&(v, _)) = lines.iter().find(|&&(v, _)| on(first, v) && on(last, v)) {
         return Some(v);
     }
@@ -3137,12 +3195,13 @@ fn collapsed_closing(sheet: &Sheet<'_>, nodes: &[(f64, f64)], reversed: bool) ->
     match touched.as_slice() {
         &[v] => Some(v),
         [] => {
-            let (_, _, v0, v1) = surface.domain();
-            let v = if (last.0 > first.0) != reversed {
-                v1
+            let (u0, u1, v0, v1) = surface.domain();
+            let (forward, left, right) = if round == 0 {
+                (last.0 > first.0, v1, v0)
             } else {
-                v0
+                (last.1 > first.1, u0, u1)
             };
+            let v = if forward != reversed { left } else { right };
             lines.iter().any(|&(w, _)| w == v).then_some(v)
         }
         _ => None,
@@ -3185,11 +3244,14 @@ impl<'a> Poles<'a> {
         deflection: f64,
     ) -> Self {
         let mut lines = Vec::new();
-        for (i, (v, pole)) in singular_points(sheet)
+        let rows = singular_points(sheet)
             .into_iter()
             .chain(collapsed_lines(sheet))
-            .enumerate()
-        {
+            .map(|(v, pole)| (false, v, pole));
+        let columns = collapsed_columns(sheet)
+            .into_iter()
+            .map(|(u, pole)| (true, u, pole));
+        for (i, (column, at_line, pole)) in rows.chain(columns).enumerate() {
             let mut key = Key::Pole(i as u8, None);
             let mut point = pole;
             let near = |p: V3| geom::dist(p, pole) <= 1e-3 * deflection;
@@ -3210,7 +3272,7 @@ impl<'a> Poles<'a> {
                     }
                 }
             }
-            lines.push((v, key, point));
+            lines.push((column, at_line, key, point));
         }
         Poles {
             sheet: *sheet,
@@ -3220,8 +3282,9 @@ impl<'a> Poles<'a> {
 
     /// A polygon point at `uv` that is not on an edge: the pole if it lies on a singular line.
     fn node(&self, uv: (f64, f64)) -> BNode {
-        for &(v, key, point) in &self.lines {
-            if (uv.1 - v).abs() <= 1e-6 * (1.0 + v.abs()) {
+        for &(column, line, key, point) in &self.lines {
+            let at = if column { uv.0 } else { uv.1 };
+            if (at - line).abs() <= 1e-6 * (1.0 + line.abs()) {
                 return BNode {
                     uv,
                     point,
@@ -4625,8 +4688,8 @@ struct Mesher<'a> {
     /// though the line is still a boundary (#735).
     odd_constraints: HashSet<FixedUndirectedEdgeHandle, FxBuild>,
     node_evaluation: Option<Box<std::cell::RefCell<crate::nurbs::SurfaceEvaluation<'a>>>>,
-    /// The sides of constant v of a B-spline surface closed in u that collapse to a point
-    /// (`collapsed_lines`), with its parameter ranges: the normal there is taken just inside.
+    /// The sides of a B-spline surface closed one way that collapse to a point
+    /// (`collapsed_columns`, `collapsed_lines`), with its parameter ranges: the normal there is taken just inside.
     collapsed: Option<(Collapsed, (f64, f64, f64, f64))>,
     /// On a B-spline surface closed both ways, its pole lines (`pole_lines`), the mean v of the
     /// face's boundary points, and a millionth of the v range: on a line the normal is taken that
@@ -4671,13 +4734,19 @@ impl<'a> Mesher<'a> {
             },
             collapsed: match surface.surface {
                 Surface::Freeform { surface: nurbs, .. } => {
-                    let lines = collapsed_lines(&surface);
-                    let mut ends = [None; 2];
-                    let (_, _, v0, _) = nurbs.domain();
-                    for (v, _) in lines {
-                        ends[usize::from(v != v0)] = Some(v);
-                    }
-                    (ends != [None; 2]).then(|| (([None; 2], ends), nurbs.domain()))
+                    let (u0, _, v0, _) = nurbs.domain();
+                    let ends = |lines: Vec<(f64, V3)>, low: f64| {
+                        let mut ends = [None; 2];
+                        for (at, _) in lines {
+                            ends[usize::from(at != low)] = Some(at);
+                        }
+                        ends
+                    };
+                    let ends = (
+                        ends(collapsed_columns(&surface), u0),
+                        ends(collapsed_lines(&surface), v0),
+                    );
+                    (ends != ([None; 2], [None; 2])).then(|| (ends, nurbs.domain()))
                 }
                 _ => None,
             },
@@ -5410,17 +5479,26 @@ impl<'a> Mesher<'a> {
         }
     }
 
-    /// Whether a triangle's corners lie along one line of constant u in space: one corner a
+    /// Whether a triangle's corners lie along one meridian (a line of constant u) in space: one corner a
     /// pole or apex (one point at every u of its line) and the other two on one u line, flat
     /// in parameter space but for the pole's u.
     fn along_meridian(&self, nodes: [Node; 3]) -> bool {
         if self.sphere.is_some() || self.cone.is_some() {
             return false;
         }
+        let columns = self
+            .collapsed
+            .is_some_and(|((columns, _), _)| columns != [None; 2]);
         (0..3).any(|k| {
             let (p, q) = (nodes[(k + 1) % 3].position, nodes[(k + 2) % 3].position);
-            matches!(nodes[k].key, Some(Key::Pole(..)))
-                && (p.x - q.x).abs() <= 1e-6 * (p.y - q.y).abs()
+            let (across, along) = ((p.x - q.x).abs(), (p.y - q.y).abs());
+            // Out of a point collapsed along v the meridians are lines of constant v.
+            let (across, along) = if columns {
+                (along, across)
+            } else {
+                (across, along)
+            };
+            matches!(nodes[k].key, Some(Key::Pole(..))) && across <= 1e-6 * along
         })
     }
 
