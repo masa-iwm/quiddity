@@ -4,6 +4,22 @@ All notable changes to quiddity-rust and haecceity. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Alpha 1's gates and their evidence are
 in [docs/alpha1.md](docs/alpha1.md).
 
+## Unreleased
+
+- **haecceity: malformed B-spline knots no longer stop the reader (For #947).**
+  - **Crash before:** an end knot repeated more than degree + 1 times stopped the whole read with a panic. So did some valid splines, whose domain ends inside the knot vector on a repeated knot; those are now evaluated.
+  - **Silently wrong before:** with other malformed knots (too many repeats at the start or in the middle, or knots that decrease), an edge was read as a curve that covers only a part of it. That also happened where a `TRIMMED_CURVE`, a `COMPOSITE_CURVE` or a swept surface uses such a spline.
+  - Now such an edge or face is unresolved, as with other geometry that can't be read: `unresolved_edges()` and `unresolved_faces()` list it, and `quiddity recognise` prints a warning. A closed edge on such a curve refuses the file with an error, as for other curves that can't be read.
+  - A knot repeated degree + 1 times in the middle is still read if the two poles there are one point, to 1e-6 mm.
+- **haecceity: some spline faces have their area again (For #952).** Since 0.7.4, some faces that cover a whole B-spline surface had no area, and their solid no volume, where an edge was stored backwards or with its knots over another range than the surface's. Where the usual measurement refuses such a face, the edge is now recognised as the surface's own side.
+- **haecceity: a face with a hole's loop that runs out along one edge and back is meshed.** Such a loop bounds no area, but the whole face was refused for it. Of 677 supplier parts, 91 had a mesh with an area more than 2% off; 12 do now.
+- **haecceity: damaged files no longer stop a mesh or a read for minutes, or panic it.**
+  - A boundary of 10,000 points or more is put into the triangulation coarse to fine. In its own order it took a quadratic time: minutes for a damaged file's huge circle, and over 30 seconds for one sound part, now about 5. Smaller boundaries are inserted as before.
+  - A face whose boundary runs back and forth across itself in that triangulation, has a point without finite parameters, or has more than 500,000 points is refused. The first took ten seconds for each try, the second panicked, the third took minutes.
+  - A face with an edge of more than 50,000 samples is refused before anything is made of them. One damaged point, radius or control point (1e7 or 1e300) gave an edge 90,000 to 430,000 samples, and its faces took over a minute. An edge of 100 m has about 35,000, and no edge of the 677 supplier parts has more than 8,193.
+  - A part whose faces have no finite box gives no point a verdict (`State::Unknown`) instead of following every ray past every edge.
+- **haecceity: `Part::mesh_for_display`** is `Part::mesh` without the exact area of the faces that do not converge, whose integration can take minutes on a damaged spline face.
+
 ## 0.7.5 (2026-12-28)
 
 **For users of 0.7.4.** Three things that 0.7.4 did worse than 0.7.3 are put right.
