@@ -5,8 +5,11 @@
 mod common;
 
 use haecceity::classify::{Classifier, State};
+use haecceity::geom::{Bounds, Surface};
+use haecceity::hlr::{View, project};
 use haecceity::read_step_file;
 use haecceity::step::read_step_file_placed;
+use haecceity::volume::{Probe, common_volume};
 
 /// The 2026-10-08 review's H7 point, outside the part: a B-spline thread flank (face 60)
 /// whose crossing the seed grid missed made a rotated placement answer In.
@@ -188,4 +191,221 @@ fn a_surface_model_beside_the_solid_bounds_no_material() {
     assert_eq!(part.faces.len(), 2);
     assert_eq!(part.faces.iter().filter(|f| f.solid.is_none()).count(), 1);
     assert_eq!(Classifier::new(&part).classify([0.0, 0.0, 0.0]), State::In);
+}
+
+/// A spindle torus (|major| < minor) crosses itself; a face lies on its outer sheet, `(rho −
+/// major)² + z² = minor²`. A ray's hits on the inner sheet must not count (#915): in the dome of
+/// the issue the wrong hit lies 0.0009 mm from the right one, in the apple with major 1e-6 mm the
+/// two can't be told apart. With major < 0 the face is the lemon between the poles.
+/// `fixtures/spindles`: domes stand on a disk at z = 0 and end at z = minor in another, or in a
+/// tip; apples and lemons are whole.
+#[test]
+fn hits_on_a_spindles_inner_sheet_do_not_count() {
+    let turn = |p: [f64; 3]| {
+        let ((s, c), (t, d)) = (0.7_f64.sin_cos(), 0.9_f64.sin_cos());
+        let (x, y) = (p[0] * c - p[1] * s, p[0] * s + p[1] * c);
+        [x + 7.0, y * d - p[2] * t - 3.0, y * t + p[2] * d + 11.0]
+    };
+    for (name, major, minor) in [
+        ("dome_0.5_2", 0.5_f64, 2.0_f64),
+        (
+            "dome_0.0004_4.4",
+            0.000_443_141_842_728_422_83,
+            4.430_975_285_440_407,
+        ),
+        ("dome_cavity_0.1_4_turned", 0.1, 4.0),
+        ("apple_3_10", 3.0, 10.0),
+        ("apple_1e-6_4", 1e-6, 4.0),
+        ("nose_-30_42", -30.0, 42.0),
+        ("lemon_-30_42_turned", -30.0, 42.0),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("tests/fixtures/spindles/{name}.step"));
+        let part = read_step_file(&path).unwrap();
+        assert!(part.input_repairs().is_empty(), "{name}");
+        let solid = Classifier::for_solid(&part, 0);
+        let whole = name.starts_with("apple") || name.starts_with("lemon");
+        let inside = |p: [f64; 3]| {
+            let rho = p[0].hypot(p[1]);
+            if !whole && (p[2] < 0.0 || p[2] > minor) {
+                return false;
+            }
+            // Under the disk that closes a dome.
+            (rho - major).hypot(p[2]) < minor || !whole && rho < major
+        };
+        let round = major + minor;
+        let place = |p| if name.ends_with("turned") { turn(p) } else { p };
+        let mut told = 0;
+        for i in 0..23 {
+            for j in 0..9 {
+                for k in 0..23 {
+                    let at = |i: i32, n: f64| (f64::from(i) + 0.37) / n;
+                    let p = [
+                        1.1 * round * (2.0 * at(i, 23.0) - 1.0),
+                        1.1 * round * (2.0 * at(j, 9.0) - 1.0),
+                        1.1 * minor * (2.0 * at(k, 23.0) - 1.0),
+                    ];
+                    let air = name.contains("cavity") == inside(p);
+                    let state = solid.classify(place(p));
+                    assert!(
+                        state == if air { State::Out } else { State::In }
+                            || state == State::Unknown,
+                        "{name} {p:?}: {state:?}"
+                    );
+                    told += usize::from(state != State::Unknown);
+                }
+            }
+        }
+        assert!(told > 4700, "{name}: {told} of 4761");
+        // A block within the solid shares all of itself with it: some came out as 0.
+        if !name.ends_with("turned") {
+            let side = 0.2 * round;
+            let low = [-0.6 * side, -0.4 * side, 0.3 * side];
+            let probe = Probe::Box(Bounds {
+                min: low,
+                max: low.map(|x| x + side),
+            });
+            let volume = common_volume(&solid, &probe);
+            assert!(
+                volume.map_or(name == "apple_1e-6_4", |v| (v / side.powi(3) - 1.0).abs()
+                    < 1e-9),
+                "{name}: {volume:?}"
+            );
+        }
+    }
+    // The issue's ray: one way out, at major + sqrt(3) / 2 minor.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/spindles/dome_0.0004_4.4.step");
+    let part = read_step_file(&path).unwrap();
+    let rays = haecceity::rays::RayCaster::for_solid(&part, 0);
+    let hits = rays
+        .clean_hits(
+            [0.0, 0.0, 4.430_975_285_440_407 / 2.0],
+            [0.6, 0.8, 0.0],
+            100.0,
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!((hits[0].t - 3.837_780_302_575_125_4).abs() < 1e-9);
+    // Close beside a pole and along the surface there, two roots come out as one: from outside
+    // to outside such a ray isn't clean, or has an even number of hits.
+    let part = read_step_file(&path.with_file_name("apple_3_10.step")).unwrap();
+    let rays = haecceity::rays::RayCaster::for_solid(&part, 0);
+    let hits = rays.clean_hits(
+        [
+            -8.644_867_238_542_478,
+            -17.007_829_153_965_705,
+            15.539_393_412_239_608,
+        ],
+        [
+            0.432_243_356_542_234_34,
+            0.850_391_462_082_606_7,
+            -0.300_000_069_903_507_64,
+        ],
+        60.0,
+    );
+    assert!(hits.as_ref().is_none_or(|h| h.len() % 2 == 0), "{hits:?}");
+    // A ray that starts on the face is no less clean: outwards it meets nothing more, inwards
+    // the far side.
+    for i in 0..40 {
+        let u = 0.1 + 0.15 * f64::from(i);
+        let rho = 3.0 + 75.0_f64.sqrt();
+        let p = [rho * u.cos(), rho * u.sin(), 5.0];
+        let out = [u.cos(), u.sin(), 0.0];
+        let count = |d| {
+            let hits = rays.clean_hits(p, d, 100.0)?;
+            Some(hits.iter().filter(|h| h.t > 1e-9).count())
+        };
+        assert_eq!(count(out), Some(0), "{u}");
+        assert_eq!(count(out.map(|x| -x)), Some(1), "{u}");
+    }
+}
+
+/// A closed face bounded only by its seam, from pole to pole and back, is all of its surface
+/// however it is turned: at the pole the seam's angle about the axis means nothing. Without a
+/// width a ball had no outline in a drawing, and an apple was taken to be nowhere near a block.
+#[test]
+fn a_face_between_its_poles_has_its_whole_range() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (tau, half) = (std::f64::consts::TAU, std::f64::consts::FRAC_PI_2);
+    let read = |name: &str| read_step_file(&dir.join(name)).unwrap();
+    let balls = [
+        read("tests/fixtures/seam_ball.step"),
+        read("tests/fixtures/spindles/whole_ball_10_6_decimals.step"),
+    ];
+    let apple = read("tests/fixtures/spindles/whole_apple_3_10_turned.step");
+    // In a file of six decimals the seam isn't quite a meridian, nor its ends the poles.
+    let lemon = read("tests/fixtures/spindles/whole_lemon_-3_10_6_decimals.step");
+    for (part, pole) in [
+        (&balls[0], half),
+        (&balls[1], half),
+        (&apple, (-0.3_f64).acos()),
+        (&lemon, 0.3_f64.acos()),
+    ] {
+        assert!(part.unresolved_faces().is_empty());
+        let (u0, u1, v0, v1) = part.uv_bounds(0).unwrap();
+        assert!((u1 - u0 - tau).abs() < 1e-9, "{u0} {u1}");
+        assert!(
+            (v0 + pole).abs() < 1e-9 && (v1 - pole).abs() < 1e-9,
+            "{v0} {v1}"
+        );
+        let domain = part.domain(0).unwrap();
+        for i in 0..100 {
+            let at = |k: i32| (f64::from(i * k % 100) + 0.5) / 100.0;
+            let (u, v) = (u0 + tau * at(1), v0 + (v1 - v0) * at(37));
+            assert!(domain.contains(u, v), "{u} {v}");
+        }
+    }
+    // Caps so thin that all of the seam lies beside the pole, one in a file of six decimals.
+    for cap in [
+        read("../../tests/fixtures/brep-conformance/thin_sphere_cap.step.gz"),
+        read("tests/fixtures/spindles/thin_cap_6_decimals.step"),
+    ] {
+        let round = |f: &usize| matches!(cap.faces[*f].surface, Surface::Sphere { .. });
+        for f in (0..cap.faces.len()).filter(round) {
+            let (u0, u1, v0, v1) = cap.uv_bounds(f).unwrap();
+            assert!((u1 - u0 - tau).abs() < 1e-9, "{u0} {u1}");
+            assert!(v1 > v0 && v1 - v0 < 0.1, "{v0} {v1}");
+        }
+    }
+    for ball in &balls {
+        let radius = 0.5 * ball.bounds().max_extent();
+        for toward in [[0.31, 0.52, 0.79], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]] {
+            let view = View::new(toward, [0.1, 1.0, 0.2]).unwrap();
+            let length: f64 = (project(ball, &view).unwrap().iter())
+                .flat_map(|c| c.points.windows(2))
+                .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+                .sum();
+            assert!((length / radius - tau).abs() < 0.01, "{toward:?}: {length}");
+        }
+    }
+    // Blocks across the apple's face.
+    let solid = Classifier::for_solid(&apple, 0);
+    let (centre, mut asked) = (apple.solid_bounds(0).centre(), 0);
+    for i in 0..60 {
+        let (z, a) = (1.0 - (f64::from(i) + 0.5) / 30.0, 2.4 * f64::from(i));
+        let flat = (1.0 - z * z).sqrt();
+        let to = [flat * a.cos(), flat * a.sin(), z];
+        let rays = solid.rays().clean_hits(centre, to, 100.0);
+        let Some(t) = rays.and_then(|h| Some(h.first()?.t)) else {
+            continue;
+        };
+        let min = [0, 1, 2].map(|k| centre[k] + t * to[k] - 1.0);
+        let probe = Probe::Box(Bounds {
+            min,
+            max: min.map(|x| x + 2.0),
+        });
+        let mut inside = 0;
+        for n in 0..1000 {
+            let at = [n % 10, n / 10 % 10, n / 100].map(|i| 0.1 + 0.2 * f64::from(i));
+            let p = [0, 1, 2].map(|k| min[k] + at[k]);
+            inside += usize::from(solid.classify(p) == State::In);
+        }
+        if let Some(volume) = common_volume(&solid, &probe) {
+            let near = 0.008 * inside as f64;
+            assert!((volume - near).abs() < 0.4, "{i}: {volume}, about {near}");
+        }
+        asked += 1;
+    }
+    assert!(asked > 40, "{asked}");
 }

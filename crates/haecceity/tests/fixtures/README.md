@@ -119,7 +119,9 @@ or z = −1, whose cap's sense alone is flipped, so it bounds the other side of 
 prove inverted; `bs-1_flip` is the small cap below z = −1 facing inward, which it repairs
 (5.236). `ho_TOR_T_F.step` (#610), from the #598 review's `gen.py`, is the upper half of the
 outer sheet of a spindle torus (R = 1, r = 2), seamed and closed by a disk, whose torus sense alone is flipped
-(signed −34.481, where as written it is 42.643). `cyl_apple_T.step` and `cyl_apple_F.step`
+(signed −34.481, where as written it is 42.643; the import repairs it, #915).
+`thin_plate_F.step` (#915, own Python generator) is a 10 × 10 × 1e-6 mm plate with every face and wire
+turned inwards: too thin to prove its material side, so it is refused (signed −1e-4). `cyl_apple_T.step` and `cyl_apple_F.step`
 (#610, from a small synthetic Python generator) are a cylinder (r = 3, height 10) capped
 by that half apple, seamed, volume 90π + 42.643…; in `_F` the cap's sense alone is flipped
 (read naively 173.495). `cyl_sph_seam_T.step` and `cyl_sph_seam_F.step` (#619, from the #610
@@ -129,6 +131,14 @@ does not hold its seam). `cylsphband_1.5_two_T.step`, `cylsphband_1.5_two_F.step
 `cylsphband_1.5_seam_F.step` (#619, from that review's `gen3.py`) cap it with the sphere zone
 0 ≤ z ≤ 1.5 (two circles, unseamed or seamed) and a disk, volume 102.375π; in the `_F` files
 the zone's sense alone is flipped (read naively 208.52, as the two caps outside the zone).
+`spindles/*.step` (#915, own Python generator) are solids with faces on a spindle torus's outer
+sheet, named `<shape>_<major>_<minor>`: a dome stands on a disk at z = 0 and ends in one at
+z = minor, a nose in its tip; an apple (major > 0) and a lemon (major < 0) are whole. The cavity
+is a dome in a 120 mm cube. `turned` ones are turned and moved off the axes. Exact inside:
+`(rho − major)² + z² < minor²`, and what lies under a dome's upper disk.
+The `whole_*` ones are one face, bounded by its seam from pole to pole, and turned; two are written
+with six decimals, as is `thin_cap_6_decimals`, a ball cap of less than 0.02 rad on its disk.
+
 For #786, `band_with_pole_seams` in `tests/side_net.rs` generates both senses from those
 synthetic `cylsphband_1.5_two_*` files. It adds a meridian traversed both ways from each
 rim to the north pole at z = 3. The seams overlap above the band. No benchmark data is used.
@@ -698,6 +708,20 @@ through instead, and their curved face lies 0.008 and 0.002 mm above its own edg
 In each pair a box overlaps a plate, and a pin of the one solid crosses a post of the other
 elsewhere. The volumes they share, 44.657322 and 0.1242387 mm³, were found by integration outside
 the library.
+
+`mitred_tubes_overlapping.step.gz`: original STEP fixture under Apache-2.0, written by a script for #954.
+Two rectangular tubes with rounded corners are mitred and overlap at the corner. The volume they share,
+472.599284 mm³, was found by integration outside the library.
+
+`touching/`: original STEP fixtures under Apache-2.0, made by a script with Open CASCADE for #954. Each
+has two solids that touch in many places and share nothing: an equal pipe tee in a block shaped
+round it, a tab with shoulders in a slot with round ends, and a block that fills another's cavity.
+In `wire_under_a_face.step.gz` a wire 0.0008 mm thick lies just under the top of a block, inside it.
+In `thin_rod_under_a_face.step.gz` it is a rod 0.003 mm thick.
+The rod of `rod_with_round_cut_ends.step.gz`, of radius 5 mm, lies 2e-5 mm deep in a block; its ends are
+cut round, and no sample point of its edges lies as low.
+In `small_tee.step.gz` and `split_rod.step.gz` two small solids only touch, but that can't be shown.
+The rods of `crossed_rods.step.gz`, of radius 5 and 3 mm at a right angle, are 1e-5 mm into each other.
 
 `second_meeting/`: pairs of original STEP fixtures under Apache-2.0, written by scripts for #861. The
 two solids cross at one place and meet slightly at another. In the `cylinders` pairs a box has two

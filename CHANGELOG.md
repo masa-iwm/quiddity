@@ -6,12 +6,29 @@ in [docs/alpha1.md](docs/alpha1.md).
 
 ## Unreleased
 
-- **haecceity: malformed B-spline knots no longer stop the reader (For #947).**
-  - **Crash before:** an end knot repeated more than degree + 1 times stopped the whole read with a panic. So did some valid splines, whose domain ends inside the knot vector on a repeated knot; those are now evaluated.
-  - **Silently wrong before:** with other malformed knots (too many repeats at the start or in the middle, or knots that decrease), an edge was read as a curve that covers only a part of it. That also happened where a `TRIMMED_CURVE`, a `COMPOSITE_CURVE` or a swept surface uses such a spline.
-  - Now such an edge or face is unresolved, as with other geometry that can't be read: `unresolved_edges()` and `unresolved_faces()` list it, and `quiddity recognise` prints a warning. A closed edge on such a curve refuses the file with an error, as for other curves that can't be read.
-  - A knot repeated degree + 1 times in the middle is still read if the two poles there are one point, to 1e-6 mm.
-- **haecceity: some spline faces have their area again (For #952).** Since 0.7.4, some faces that cover a whole B-spline surface had no area, and their solid no volume, where an edge was stored backwards or with its knots over another range than the surface's. Where the usual measurement refuses such a face, the edge is now recognised as the surface's own side.
+- **Slots and pockets with divided walls are found (For #714).** Some CAD systems write one flat wall as several faces. Quiddity joined them only where straight, square cuts divided the wall in one direction.
+  - **Wrong before, without a warning:** where the dividing edge was askew or a spline, or the wall was divided both ways, a slot could be missing, or read as channels or as pockets half as deep. A pocket with divided walls and floor was read as a prismatic pocket only.
+  - Now the faces count as one wall if together they fill one plain rectangle and the wall across is whole too. **Not covered:** other divided walls are still read face by face, for example where a slot or pocket goes on in a deeper one. Such a slot or pocket can still be missing, or get a length or depth that ends at a joint.
+  - **Turned parts written with few decimals:** of the slots and pockets that are read without divided walls, 127 of 161 are now read with them at 6 decimals (61 before), and all at 7. At 6 decimals or fewer, a few that were read before are now missing: 19 against 447 new ones in our tests.
+  - A prismatic pocket's `sides` and `section` no longer count the joints in a divided wall as corners. Some openings right through a part, their walls divided askew or along a curve, were read as prismatic pockets and no longer are.
+  - A four-sided pocket with divided walls that was a prismatic pocket is now in `pockets`. It loses its entry in `section_recesses`, which had the right size but called it hexagonal or polygonal; the full document lists a refusal instead.
+  - A pocket whose floor is divided too is found with its size, but its floor is still listed as a step level as well, and its end walls can be too.
+
+- **More commands and Python functions warn of a face or edge that couldn't be read.** Features near one can be missing or wrong. `quiddity FILE.STEP`, `quiddity correspond` and `quiddity serve` warned already.
+  - Now `quiddity evidence` and `quiddity fingerprints` print such a line on stderr too. `fingerprints` also prints the other warnings of `quiddity FILE.STEP`, such as a missing part frame. The JSON and the exit codes don't change.
+  - In Python, `recognise`, `recognise_product`, `recognise_products`, `recognise_with_evidence`, `evidence`, `fingerprints` and `correspond` raise one `UserWarning` for such a part. **For programs that turn warnings into errors:** such a part now stops them.
+  - The line from `evidence` and `recognise_with_evidence` names at most ten faces and ten edges; `quiddity FILE.STEP` names them all.
+
+- **haecceity: solids with a spindle torus face were read wrong inside (For #915).** Such a torus (major radius smaller than the tube radius) crosses itself, and rays also counted hits on its inner sheet, which is no part of the face.
+  - **Wrong before:** points inside such a solid could be told as outside, and the other way round. `common_volume` could give a wrong volume, also 0 for a block wholly inside the solid, without a warning. So could what is built on these two.
+  - **Which shapes:** faces whose tube radius is more than twice the major radius, faces that run to the torus's axis, and all with a negative major radius, where rays also missed the ends of the face. Ring and horn tori aren't affected.
+  - Volumes, areas and centres of gravity of such solids were right and don't change.
+  - Such a solid written inside out, or with only that face's sense wrong, is now repaired like others. Many of these had no volume before; now they have one, and `input_repairs()` names the repair.
+
+- **haecceity: turned balls were missing from drawings.** A ball bounded only by its seam got a parameter range without width from `uv_bounds` where the seam's angle at the pole came out by rounding: on most turned balls, and on those in files with few decimals. In 0.7.6 and before, at least since 0.7.2.
+  - **Missing before, without a warning:** the ball's outline in hidden-line views, and its outline in sections. Balls with cuts could lose a part of theirs. Meshes were right.
+  - **Wrong before:** `common_volume` for a whole apple or lemon (a spindle torus as one face) and another solid could be 0 or the whole of the other solid. Such pairs may now get `None`: they are refused, not measured.
+  - `uv_bounds` now gives such faces their whole range. For a spindle torus as one face it runs from pole to pole. A turned profile with such a face now ends on the axis; it ended up to 0.07 mm before it in our tests.
 - **haecceity: a face with a hole's loop that runs out along one edge and back is meshed.** Such a loop bounds no area, but the whole face was refused for it. Of 677 supplier parts, 91 had a mesh with an area more than 2% off; 12 do now.
 - **haecceity: two kinds of face that were left out of a mesh are meshed.** Of 677 supplier parts, 235 had faces left out; 140 do now, most of them small.
   - A B-spline cap written with its profile first (closed in v, its tip a side of constant u) and bounded by one rim, such as a drill point. The same cap written the other way round was meshed already.
@@ -28,6 +45,32 @@ in [docs/alpha1.md](docs/alpha1.md).
   - A face with an edge of more than 50,000 samples is refused before anything is made of them. One damaged point, radius or control point (1e7 or 1e300) gave an edge 90,000 to 430,000 samples, and its faces took over a minute. An edge of 100 m has about 35,000, and no edge of the 677 supplier parts has more than 8,193.
   - A part whose faces have no finite box gives no point a verdict (`State::Unknown`) instead of following every ray past every edge.
 - **haecceity: `Part::mesh_for_display`** is `Part::mesh` without the exact area of the faces that do not converge, whose integration can take minutes on a damaged spline face.
+
+## 0.7.6 (2026-12-29)
+
+**For users of 0.7.5.** Volumes that were missing, and a crash fixed.
+
+- **What you must do.** Nothing, unless a program of yours reads `refusals[].entity` in assembly manifests: for a closed edge that can't be read it is now the edge's number, not the product definition's. No format and no function has changed. Manifests written by 0.7.5 must be made again, as after every release.
+- **What you gain.**
+  - A file with malformed B-spline knots no longer stops the reader.
+  - Some solids with spline faces have their volume and area again, as in 0.7.3.
+  - `common_volume` answers more often for two solids with cylinders in different directions, above all where they only touch: a tab in a slot, a tube end on a tube.
+- **What you lose.** Where a file's B-spline knots are malformed, an edge or face that was silently read wrong is now listed as unresolved. With such knots on a closed edge the whole file is refused; 0.7.5 read some of these files in part. `quiddity manifest` refuses only the product.
+- **What is still missing.** Two solids that touch at cones, spheres, tori or spline faces often get no shared volume. No answer means not known, never zero.
+- **Time.** Recognition of six large parts takes 0.2 to 0.4% more instructions; one small stepped shaft takes 46% more, 0.9 instead of 0.6 billion. A question about two solids can take longer than before if 0.7.5 had no answer to it: up to about 6 s for the proof that they only touch, and up to about 10 s where many curved faces cross. Two pairs in a motorcycle shock absorber go from almost nothing to 60 and 73 billion instructions, about 3.5 s, and still have no answer.
+
+- **haecceity: malformed B-spline knots no longer stop the reader (For #947).**
+  - **Crash before:** an end knot repeated more than degree + 1 times stopped the whole read with a panic. So did some valid splines, whose domain ends inside the knot vector on a repeated knot; those are now evaluated.
+  - **Silently wrong before:** with other malformed knots (too many repeats at the start or in the middle, or knots that decrease), an edge was read as a curve that covers only a part of it. That also happened where a `TRIMMED_CURVE`, a `COMPOSITE_CURVE` or a swept surface uses such a spline.
+  - Now such an edge or face is unresolved, as with other geometry that can't be read: `unresolved_edges()` and `unresolved_faces()` list it, and `quiddity recognise` prints a warning. With such knots on a closed edge the whole file is refused; 0.7.5 read some of these files in part. `quiddity manifest` refuses only the product. The error names the edge and says that its B-spline can't be used.
+  - In a manifest, `refusals[].entity` for a product refused over a closed edge that can't be read is now the edge's number; it was the product definition's. The product is in `products`, as before.
+  - A knot repeated degree + 1 times in the middle is still read if the two poles there are one point, to 1e-6 mm.
+- **haecceity: some spline faces have their area again (For #952).** Since 0.7.4, some faces that cover a whole B-spline surface had no area, and their solid no volume, where an edge was stored backwards or with its knots over another range than the surface's. Where the usual measurement refuses such a face, the edge is now recognised as the surface's own side.
+- **haecceity: `common_volume` measures more solids with crossing cylinders (For #954).** Two tubes or channels mitred at a corner often had no answer in 0.7.5, because the measurement stopped at its line limit. The limit is now 2,000,000 lines, as for one curved solid. A question that still has no answer can take much longer: up to about ten seconds in our tests.
+- **haecceity: a spline face keeps its area where an edge differs from it in the last digits (For #959).** Since 0.7.4, a face with very narrow knot spans had no area, and its solid no volume, if an edge's poles differed from the surface's own side by as little as 2e-15 mm. Differences of round-off in a spline edge's poles, weights or ends no longer count.
+- **haecceity: `common_volume` answers both ways round (For #954).** For two solids it could give a volume when asked one way and `None` with the two changed over. After a `None` it now asks the other way itself, if both solids are whole, have a known volume and are on average thicker than 0.0001 mm. Answers given before don't change. A question that still has no answer can take longer.
+- **haecceity: a spline face keeps its area where the file writes one of its edges as a curve of its own (For #959).** Since 0.7.4, a face with very narrow knot spans had no area, and its solid no volume, if one edge had other knots than the face's own side there, though it ran only 2e-9 to 4e-9 mm beside it. Such an edge now counts as the side if the strip between the two is proved to be at most 1e-8 mm wide on average, in every piece, and at most 1e-8 of the face's area. One edge per face. Only faces that had no area before are measured this way.
+- **haecceity: `common_volume` proves that many solids which only touch share nothing (For #954).** 0.7.5 often gave `None` for two solids with cylinders in different directions that touch in several places, such as a tab in a slot or a tube end on a tube. Many now get 0; all faces near both must be flat or cylindrical. It is a proof, not a sample: where it can't be shown, the answer stays `None`. A question that ends without an answer can take up to about 6 s more. Such a 0 means that what they share is at most 2e-6 mm thick, measured at right angles from their faces: on 1 dm² of contact that can be 0.02 mm³. Beside edges it can hide less than 1e-8 of the smaller solid and 1e-3 mm³ more. Faces that lie on each other must do so to about 1e-7 mm, so parts turned out of the axes and written with 6 or 7 decimals may stay `None`. All this holds for the proof only, not for the older answer 0 where the solids' boxes don't meet: that goes by points on the edges and can miss an overlap up to about 2e-4 mm deep for each solid with spline edges, more where edges lie off their faces.
 
 ## 0.7.5 (2026-12-28)
 
