@@ -1558,6 +1558,11 @@ impl<'a> PartMesher<'a> {
         {
             box_points.push((u, points[0].1));
         }
+        // A sphere whose one loop is a hole reaches both poles.
+        if holed_sphere(f, &loops) {
+            let pole = 0.5 * std::f64::consts::PI;
+            box_points.extend([(0.0, -pole), (TAU, pole)]);
+        }
         // A whole sphere bounded by one vertex loop at a pole reaches the other pole too.
         if let Some(v) = other_pole(f, &loops) {
             box_points.push((0.0, v));
@@ -2239,6 +2244,20 @@ fn triangulate_face(
         );
     }
 
+    // A sphere whose one loop is a hole (a ball with a flat): the strip between its poles' lines,
+    // less the hole.
+    let holed_sphere =
+        winding_u.is_empty() && winding_v.is_empty() && holed_sphere(f, &setup.loops);
+    if holed_sphere {
+        for v in [-0.5 * std::f64::consts::PI, 0.5 * std::f64::consts::PI] {
+            winding_u.push(
+                (0..=64)
+                    .map(|i| poles.node((TAU * i as f64 / 64.0, v)))
+                    .collect(),
+            );
+        }
+    }
+
     // Each hole stretch along a pole line opened into the outer polygon: the hole's points
     // before and after it, and the pole.
     let mut pole_runs: Vec<[BNode; 3]> = Vec::new();
@@ -2261,15 +2280,22 @@ fn triangulate_face(
             }
             polygons
         }
-        (2, 0) => strip(
-            &sheet,
-            setup.scale,
-            winding_u,
-            closed,
-            deflection,
-            angular,
-            false,
-        )?,
+        (2, 0) => {
+            let polygons = strip(
+                &sheet,
+                setup.scale,
+                winding_u,
+                closed,
+                deflection,
+                angular,
+                false,
+            )?;
+            if holed_sphere {
+                merge_pole_holes(surface, polygons, &mut pole_runs)
+            } else {
+                polygons
+            }
+        }
         (0, 2) => strip(
             &sheet,
             setup.scale,
@@ -2751,6 +2777,19 @@ fn other_pole(f: &crate::brep::Face, loops: &[Vec<(f64, f64)>]) -> Option<f64> {
         .iter()
         .all(|p| f.surface.singular_v(p.1) == Some(pole))
         .then_some(-pole)
+}
+
+/// Whether a sphere face's one loop is a hole: it closes in parameter space with the face on its
+/// outer side (a loop runs with the face on its left, seen from its normal's side). The face is
+/// then the whole sphere less the loop, not what the loop encloses.
+fn holed_sphere(f: &crate::brep::Face, loops: &[Vec<(f64, f64)>]) -> bool {
+    let sense = if f.reversed { -1.0 } else { 1.0 };
+    let (Surface::Sphere { .. }, [points]) = (&f.surface, loops) else {
+        return false;
+    };
+    points.len() > 2
+        && (points[points.len() - 1].0 - points[0].0).abs() < 0.5 * std::f64::consts::PI
+        && sense * area_of(points.iter().copied()) < 0.0
 }
 
 /// Whether `p` and `q` are consecutive points of one of the face's edges' plans: a chord of
@@ -3998,19 +4037,23 @@ fn dedup_consecutive(polygon: &mut Vec<BNode>, along: &dyn Fn(&BNode, &BNode) ->
 
 /// Twice the signed area of a closed polygon.
 fn signed_area(polygon: &[BNode]) -> f64 {
-    let Some((anchor, tail)) = polygon.split_first() else {
+    area_of(polygon.iter().map(|n| n.uv))
+}
+
+/// Twice the signed area of the closed polygon through `points`.
+fn area_of(mut points: impl Iterator<Item = (f64, f64)>) -> f64 {
+    let Some((u0, v0)) = points.next() else {
         return 0.;
     };
-    let (u0, v0) = anchor.uv;
-    let Some((first, rest)) = tail.split_first() else {
+    let Some(first) = points.next() else {
         return 0.;
     };
     // A fan about the first vertex: the closing term and first term are
     // zero. Translate and reuse each point, without a modulo per edge.
-    let (mut x, mut y) = (first.uv.0 - u0, first.uv.1 - v0);
+    let (mut x, mut y) = (first.0 - u0, first.1 - v0);
     let mut twice = 0.;
-    for node in rest {
-        let (u, v) = (node.uv.0 - u0, node.uv.1 - v0);
+    for point in points {
+        let (u, v) = (point.0 - u0, point.1 - v0);
         twice += x * v - u * y;
         (x, y) = (u, v);
     }

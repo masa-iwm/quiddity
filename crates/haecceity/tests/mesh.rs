@@ -2050,3 +2050,49 @@ fn a_spheroid_over_half_a_turn_meshes_its_own_side_of_the_poles() {
         }
     }
 }
+
+/// A sphere's face whose one loop is a hole (a ball with a flat on its side): it is the ball less
+/// the hole. The hole was meshed instead of the face, kept and unnoticed.
+#[test]
+fn a_sphere_with_a_hole_and_no_outer_loop_is_meshed_as_the_rest_of_the_ball() {
+    // A sphere of radius 5 cut by the planes x = 4 and x = -3, away from its poles, and by one
+    // whose cap reaches over the pole.
+    let entities = [
+        "#100=CARTESIAN_POINT('',(0.,0.,0.))",
+        "#101=DIRECTION('',(0.,0.,1.))",
+        "#102=DIRECTION('',(1.,0.,0.))",
+        "#103=AXIS2_PLACEMENT_3D('',#100,#101,#102)",
+        "#130=SPHERICAL_SURFACE('',#103,5.)",
+        "#110=CARTESIAN_POINT('',(4.,0.,0.))",
+        "#111=AXIS2_PLACEMENT_3D('',#110,#102,#101)",
+        "#112=CIRCLE('',#111,3.)",
+        "#113=CARTESIAN_POINT('',(4.,0.,3.))",
+        "#114=VERTEX_POINT('',#113)",
+        "#115=EDGE_CURVE('',#114,#114,#112,.T.)",
+        "#116=ORIENTED_EDGE('',*,*,#115,.F.)",
+        "#118=EDGE_LOOP('',(#116))",
+        "#117=FACE_BOUND('',#118,.T.)",
+        "#120=CARTESIAN_POINT('',(-3.,0.,0.))",
+        "#121=DIRECTION('',(-1.,0.,0.))",
+        "#123=AXIS2_PLACEMENT_3D('',#120,#121,#101)",
+        "#124=CIRCLE('',#123,4.)",
+        "#125=CARTESIAN_POINT('',(-3.,0.,4.))",
+        "#126=VERTEX_POINT('',#125)",
+        "#128=EDGE_CURVE('',#126,#126,#124,.T.)",
+        "#129=ORIENTED_EDGE('',*,*,#128,.F.)",
+        "#131=EDGE_LOOP('',(#129))",
+        "#127=FACE_BOUND('',#131,.T.)",
+    ];
+    for (bounds, height) in [("#117", 1.0), ("#127", 2.0)] {
+        let face = format!("#140=ADVANCED_FACE('',({bounds}),#130,.T.)");
+        let mut entities = entities.to_vec();
+        entities.push(&face);
+        let (_, mesh) = mesh_of_face(&entities);
+        let exact = std::f64::consts::TAU * 5.0 * (10.0 - height);
+        let area = mesh.area();
+        assert!((area / exact - 1.0).abs() < 0.01, "{area} for {exact}");
+        let (left, right) = (bounds.contains("127"), bounds.contains("117"));
+        let inside = |p: &V3| (!right || p[0] < 4.0 + 1e-6) && (!left || p[0] > -3.0 - 1e-6);
+        assert!(mesh.points.iter().all(inside));
+    }
+}

@@ -16,6 +16,7 @@ in [docs/alpha1.md](docs/alpha1.md).
 - **haecceity: two kinds of face that were left out of a mesh are meshed.** Of 677 supplier parts, 235 had faces left out; 140 do now, most of them small.
   - A B-spline cap written with its profile first (closed in v, its tip a side of constant u) and bounded by one rim, such as a drill point. The same cap written the other way round was meshed already.
   - A sphere's face between two loops round its axis that are not both circles about it, such as a ball round a screwdriver's recess. Each loop was closed through its own pole, and the two caps were refused as crossing.
+- **haecceity: a ball with a hole was meshed as the hole.** A sphere's face whose one loop is a hole (a ball joint's end with one flat) has no outer loop. The hole's cap was meshed instead of the rest of the ball, and nothing said so. Of 677 supplier parts, 132 had such a face. It is now the ball less its hole.
 - **haecceity: damaged files no longer stop a mesh or a read for minutes, or panic it.**
   - A boundary of 10,000 points or more is put into the triangulation coarse to fine. In its own order it took a quadratic time: minutes for a damaged file's huge circle, and over 30 seconds for one sound part, now about 5. Smaller boundaries are inserted as before.
   - A face whose boundary runs back and forth across itself in that triangulation, has a point without finite parameters, or has more than 500,000 points is refused. The first took ten seconds for each try, the second panicked, the third took minutes.
