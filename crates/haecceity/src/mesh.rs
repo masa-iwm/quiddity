@@ -2662,10 +2662,10 @@ fn close_pole_run(
     [before, pole, after]: &[BNode; 3],
     mesh: &mut FaceMesh,
 ) -> Result<(), &'static str> {
-    let (Some(Key::Shared(a)), Some(Key::Pole(_, Some(p))), Some(Key::Shared(b))) =
+    let (Some(Key::Shared(a)), Some(Key::Pole(_, p)), Some(Key::Shared(b))) =
         (before.key, pole.key, after.key)
     else {
-        return Err("no edge points or vertex beside the pole");
+        return Err("no edge points beside the pole");
     };
     if a == b {
         // The routing left only one point of the loop off the pole: the stretch runs from it
@@ -2673,11 +2673,18 @@ fn close_pole_run(
         return Err("all of the hole but one point lies within a degree of the pole");
     }
     let find = |q: BoundaryPoint| mesh.boundary.iter().position(|&x| x == Some(q));
-    let (Some(ia), Some(ip), Some(ib)) = (find(a), find(p), find(b)) else {
+    // The pole is one of the part's points, or a point of the face's own.
+    let at_pole = match p {
+        Some(p) => find(p),
+        None => (0..mesh.points.len())
+            .find(|&i| mesh.boundary[i].is_none() && mesh.points[i] == pole.point),
+    };
+    let (Some(ia), Some(ip), Some(ib)) = (find(a), at_pole, find(b)) else {
         return Err("its points beside the pole are not in its mesh");
     };
     // The loop's chords from `a` to `b`: its edges' plan points in loop order, the way round
-    // whose points between them the stretch left out (none of them in the face's mesh).
+    // whose points between them the stretch left out (none of them in the face's mesh, but the
+    // pole itself where the loop passes through it).
     let Some(chain) = part.faces[face].loops.iter().find_map(|lp| {
         let mut points: Vec<(BoundaryPoint, V3)> = Vec::new();
         for &(e, forward) in &lp.edges {
@@ -2703,8 +2710,9 @@ fn close_pole_run(
         let ahead = (j + n - i) % n;
         let forward: Vec<_> = (0..=ahead).map(|s| points[(i + s) % n]).collect();
         let backward: Vec<_> = (0..=n - ahead).map(|s| points[(i + n - s) % n]).collect();
-        let left_out =
-            |c: &Vec<(BoundaryPoint, V3)>| c[1..c.len() - 1].iter().all(|q| find(q.0).is_none());
+        let left_out = |c: &Vec<(BoundaryPoint, V3)>| {
+            (c[1..c.len() - 1].iter()).all(|q| Some(q.0) == p || find(q.0).is_none())
+        };
         match (left_out(&forward), left_out(&backward)) {
             (true, true) if backward.len() < forward.len() => Some(backward),
             (true, _) => Some(forward),
@@ -2714,7 +2722,18 @@ fn close_pole_run(
     }) else {
         return Err("no way round its loop between its points beside the pole was left out");
     };
-    let inner = &chain[1..chain.len() - 1];
+    // Through the pole itself, the loop's chords to it from the points beside it are the mesh's
+    // sides already.
+    let through = chain[1..chain.len() - 1]
+        .iter()
+        .position(|q| Some(q.0) == p);
+    let mut inner = chain[1..chain.len() - 1].to_vec();
+    if let Some(k) = through {
+        inner.remove(k);
+    }
+    if through.is_some() && inner.is_empty() {
+        return Ok(());
+    }
     // The side between `a` and the pole's direction in the face's triangle on it; the fan
     // faces as the surface does there (outward, as the triangles are wound).
     let Some(a_to_pole) = mesh.triangles.iter().find_map(|&t| {
@@ -2744,12 +2763,16 @@ fn close_pole_run(
             inner[i - count].1
         }
     };
-    let ids: Vec<usize> = std::iter::once(ia)
+    let mut ids: Vec<usize> = std::iter::once(ia)
         .chain(count..count + inner.len())
         .chain([ib])
         .collect();
+    if let Some(k) = through {
+        ids.insert(k + 1, ip);
+    }
     let fan: Vec<[usize; 3]> = ids
         .windows(2)
+        .filter(|w| !w.contains(&ip))
         .map(|w| {
             if a_to_pole {
                 [ip, w[0], w[1]]
@@ -2767,7 +2790,7 @@ fn close_pole_run(
         // cuts across the hole, which no fan from the pole mends.
         return Err("the hole's chords beside the pole do not all face the pole");
     }
-    for &(q, point) in inner {
+    for &(q, point) in &inner {
         mesh.points.push(point);
         mesh.uv
             .push(f.surface.parameters(point, None).unwrap_or(mesh.uv[ip]));

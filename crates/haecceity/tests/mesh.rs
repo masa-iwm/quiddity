@@ -2098,6 +2098,60 @@ fn a_sphere_with_holes_and_no_outer_loop_is_meshed_as_the_rest_of_the_ball() {
     }
 }
 
+/// A ball with a flat whose circle passes through the ball's pole, at its vertex or between
+/// samples, or a hair beside it: the loop runs along the pole's line there, and the face was
+/// refused where the pole is one of the loop's own points.
+#[test]
+fn a_ball_with_a_flat_through_its_pole_is_meshed() {
+    // The plane's normal leans from the axis as far as the circle opens (and a little more).
+    let (radius, open) = (5.0_f64, 0.6_f64);
+    for lean in [0.0, 1e-9, 1e-4] {
+        for start in [0.0, 1.0, std::f64::consts::PI] {
+            let (s, c) = (open + lean).sin_cos();
+            let (normal, across) = ([s, 0.0, c], [-c, 0.0, s]);
+            let x = geom::add(
+                geom::scale(across, f64::cos(start)),
+                geom::scale([0.0, 1.0, 0.0], f64::sin(start)),
+            );
+            let centre = geom::scale(normal, radius * open.cos());
+            let r = radius * open.sin();
+            let vertex = geom::add(centre, geom::scale(x, r));
+            let triple = |p: V3| format!("({:?},{:?},{:?})", p[0], p[1], p[2]);
+            let entities: [String; 17] = [
+                "#100=CARTESIAN_POINT('',(0.,0.,0.))".into(),
+                "#101=DIRECTION('',(0.,0.,1.))".into(),
+                "#102=DIRECTION('',(1.,0.,0.))".into(),
+                "#103=AXIS2_PLACEMENT_3D('',#100,#101,#102)".into(),
+                "#130=SPHERICAL_SURFACE('',#103,5.)".into(),
+                format!("#110=CARTESIAN_POINT('',{})", triple(centre)),
+                format!("#111=DIRECTION('',{})", triple(normal)),
+                format!("#112=DIRECTION('',{})", triple(x)),
+                "#113=AXIS2_PLACEMENT_3D('',#110,#111,#112)".into(),
+                format!("#114=CIRCLE('',#113,{r:?})"),
+                format!("#115=CARTESIAN_POINT('',{})", triple(vertex)),
+                "#116=VERTEX_POINT('',#115)".into(),
+                "#117=EDGE_CURVE('',#116,#116,#114,.T.)".into(),
+                "#118=ORIENTED_EDGE('',*,*,#117,.F.)".into(),
+                "#119=EDGE_LOOP('',(#118))".into(),
+                "#120=FACE_BOUND('',#119,.T.)".into(),
+                "#140=ADVANCED_FACE('',(#120),#130,.T.)".into(),
+            ];
+            let entities: Vec<&str> = entities.iter().map(String::as_str).collect();
+            let (_, mesh) = mesh_of_face(&entities);
+            let exact = std::f64::consts::TAU * radius * radius * (1.0 + open.cos());
+            let area = mesh.area();
+            let at = format!("lean {lean} start {start}");
+            assert!(
+                (area / exact - 1.0).abs() < 0.01,
+                "{at}: {area} for {exact}"
+            );
+            // Closed but for the circle's own chords.
+            let edge_points = mesh.boundary.iter().flatten().count();
+            assert_eq!(open_sides(&mesh), edge_points, "{at}");
+        }
+    }
+}
+
 /// A ring narrower than its circles' chords sag: every point of the inner circle, as thinned,
 /// lay outside the outer one, and the ring was refused. Its edges are thinned less.
 #[test]
