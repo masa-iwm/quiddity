@@ -238,6 +238,17 @@ type Side<'a> = ((usize, usize), bool, &'a Node, &'a Node, &'a Node);
 
 /// Why a face's boundary cannot be triangulated as it is thinned.
 const CROSSES: &str = "its boundary crosses itself in parameter space";
+/// Why a face whose hole's points all lie outside its outer loop is refused (`place_hole`).
+const HOLE_OUTSIDE: &str = "an inner loop lies outside the face's outer loop";
+/// Why a face with a boundary thinned to a line or a point is refused.
+const COLLAPSES: &str = "a boundary polygon collapses to fewer than three points";
+
+/// Whether a face is refused for its boundary's chords alone, so with its edges thinned less it
+/// may mesh: they cross, or a hole as close to the outer loop as their sag (a ring a hundredth
+/// of a millimetre wide) lies outside it, or a boundary smaller than the deflection has no area.
+fn chords_refused(why: &str) -> bool {
+    why == CROSSES || why == HOLE_OUTSIDE || why == COLLAPSES
+}
 
 /// A mesh vertex on the part's edges, the same in every face that uses that edge: a vertex of
 /// the part (the least-numbered one at its point), or a point of an edge's discretisation (its
@@ -725,14 +736,14 @@ pub fn tie_work() -> usize {
 }
 
 /// Whether a face's edges are thinned less (see [`BOUNDARY_LEVELS`]) and it is meshed again:
-/// `Some(false)` where its boundary crosses itself in parameter space (one level less),
+/// `Some(false)` where its boundary's chords cross or collapse (`chords_refused`, one level less),
 /// `Some(true)` where a triangle folded over its own boundary chords (down to the samples
 /// themselves: the face is narrower than its chords' sag across it, a thread's run-out ribbon
 /// a few micrometres wide beside chords that sag a hundredth of a millimetre, #639, and only
 /// the samples' own spacing comes near its width).
 fn thin_less(result: &Meshed) -> Option<bool> {
     match result {
-        Err(why) => (why == CROSSES).then_some(false),
+        Err(why) => chords_refused(why).then_some(false),
         Ok((_, _, chords)) => chords.folded.then_some(true),
     }
 }
@@ -857,11 +868,11 @@ impl PartMesher<'_> {
                     dirty[f] = false;
                 }
             }
-            // A face whose boundary crosses itself: its edges at its finest-thinned level are
+            // A face whose boundary's chords cross or collapse (`chords_refused`): its edges at its finest-thinned level are
             // thinned one level less, and every face on them meshed again.
             let mut raised = false;
             for (f, result) in out.iter().enumerate() {
-                if !matches!(result, Some(Err(why)) if why == CROSSES) {
+                if !matches!(result, Some(Err(why)) if chords_refused(why)) {
                     continue;
                 }
                 let edges = part.face_edges(f);
@@ -915,7 +926,7 @@ impl PartMesher<'_> {
                 // first, as before; only where that is spent are its kept samples given up.
                 let mut raised = Vec::new();
                 for &g in &broken_faces {
-                    if !matches!(&out[g], Some(Err(why)) if why == CROSSES) {
+                    if !matches!(&out[g], Some(Err(why)) if chords_refused(why)) {
                         continue;
                     }
                     let edges = part.face_edges(g);
@@ -1557,6 +1568,11 @@ impl<'a> PartMesher<'a> {
             && let Some(u) = collapsed_closing(&sheet, points, f.reversed, 1)
         {
             box_points.push((u, points[0].1));
+        }
+        // A sphere all of whose loops are holes reaches both poles.
+        if holed_sphere(f, &loops) {
+            let pole = 0.5 * std::f64::consts::PI;
+            box_points.extend([(0.0, -pole), (TAU, pole)]);
         }
         // A whole sphere bounded by one vertex loop at a pole reaches the other pole too.
         if let Some(v) = other_pole(f, &loops) {
@@ -2205,8 +2221,9 @@ fn triangulate_face(
             if !(n > 2 && along(&first, &last) && (strays(&nodes[n - 2], &first) || wide)) {
                 nodes.pop();
             }
+            remove_spikes(&mut nodes, &strays);
             if nodes.len() < 3 {
-                return Err("a boundary loop has fewer than three points".into());
+                return Err(COLLAPSES.into());
             }
             closed.push(nodes);
         }
@@ -2239,6 +2256,20 @@ fn triangulate_face(
         );
     }
 
+    // A sphere all of whose loops are holes (a ball with sockets): the strip between its poles'
+    // lines, less the holes.
+    let holed_sphere =
+        winding_u.is_empty() && winding_v.is_empty() && holed_sphere(f, &setup.loops);
+    if holed_sphere {
+        for v in [-0.5 * std::f64::consts::PI, 0.5 * std::f64::consts::PI] {
+            winding_u.push(
+                (0..=64)
+                    .map(|i| poles.node((TAU * i as f64 / 64.0, v)))
+                    .collect(),
+            );
+        }
+    }
+
     // Each hole stretch along a pole line opened into the outer polygon: the hole's points
     // before and after it, and the pole.
     let mut pole_runs: Vec<[BNode; 3]> = Vec::new();
@@ -2261,15 +2292,22 @@ fn triangulate_face(
             }
             polygons
         }
-        (2, 0) => strip(
-            &sheet,
-            setup.scale,
-            winding_u,
-            closed,
-            deflection,
-            angular,
-            false,
-        )?,
+        (2, 0) => {
+            let polygons = strip(
+                &sheet,
+                setup.scale,
+                winding_u,
+                closed,
+                deflection,
+                angular,
+                false,
+            )?;
+            if holed_sphere {
+                merge_pole_holes(surface, polygons, &mut pole_runs)
+            } else {
+                polygons
+            }
+        }
         (0, 2) => strip(
             &sheet,
             setup.scale,
@@ -2322,7 +2360,7 @@ fn triangulate_face(
         // deflection, comes down to a side walked both ways or to a point: it bounds no area,
         // and the face lies on both its sides (see `Mesher::odd_constraints`).
         if polygon.is_empty() || (index == 0 && polygon.len() < 3) {
-            return Err("a boundary polygon collapses to fewer than three points".into());
+            return Err(COLLAPSES.into());
         }
         // Each side, a straight line in parameter space, must lie along the boundary in space.
         // A side along a parameter line that strays from its chord is a line of the parameter
@@ -2469,6 +2507,7 @@ fn triangulate_face(
         }
         *polygon = sampled;
     }
+    unite_repeats(&mut polygons);
 
     let refine = !matches!(surface, Surface::Plane { .. });
     let sphere = setup
@@ -2751,6 +2790,20 @@ fn other_pole(f: &crate::brep::Face, loops: &[Vec<(f64, f64)>]) -> Option<f64> {
         .iter()
         .all(|p| f.surface.singular_v(p.1) == Some(pole))
         .then_some(-pole)
+}
+
+/// Whether each of a sphere face's loops is a hole: it closes in parameter space with the face
+/// on its outer side (a loop runs with the face on its left, seen from its normal's side). The
+/// face is then the whole sphere less the loops, and none of them its outer boundary.
+fn holed_sphere(f: &crate::brep::Face, loops: &[Vec<(f64, f64)>]) -> bool {
+    let sense = if f.reversed { -1.0 } else { 1.0 };
+    matches!(f.surface, Surface::Sphere { .. })
+        && !loops.is_empty()
+        && loops.iter().all(|points| {
+            points.len() > 2
+                && (points[points.len() - 1].0 - points[0].0).abs() < 0.5 * std::f64::consts::PI
+                && sense * area_of(points.iter().copied()) < 0.0
+        })
 }
 
 /// Whether `p` and `q` are consecutive points of one of the face's edges' plans: a chord of
@@ -3996,21 +4049,88 @@ fn dedup_consecutive(polygon: &mut Vec<BNode>, along: &dyn Fn(&BNode, &BNode) ->
     }
 }
 
+/// Gives a boundary point the polygons use more than once, at places apart by no more than
+/// round-off, its first place each time (a loop through one vertex twice finds its parameters
+/// once per edge, and the last digits differ): two triangulation vertices there would make the
+/// sides leaving them cross. Uses a real distance apart (a turn round, along a pole's line)
+/// are left.
+fn unite_repeats(polygons: &mut [Vec<BNode>]) {
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for n in polygons.iter().flatten() {
+        for (i, x) in [n.uv.0, n.uv.1].into_iter().enumerate() {
+            (lo[i], hi[i]) = (lo[i].min(x), hi[i].max(x));
+        }
+    }
+    let near = [0, 1].map(|i| 1e-9 * (hi[i] - lo[i]));
+    let mut places: BTreeMap<Key, Vec<(f64, f64)>> = BTreeMap::new();
+    for n in polygons.iter_mut().flatten() {
+        let Some(key) = n.key else { continue };
+        let places = places.entry(key).or_default();
+        match places
+            .iter()
+            .find(|p| (p.0 - n.uv.0).abs() <= near[0] && (p.1 - n.uv.1).abs() <= near[1])
+        {
+            Some(&place) => n.uv = place,
+            None => places.push(n.uv),
+        }
+    }
+}
+
+/// Drops from a closed polygon each stretch it runs out along and straight back (an edge the
+/// loop uses both ways, from its boundary to a point inside the face): it bounds no area, the
+/// face lies on both its sides, and the two runs' parameters, each found by itself, can cross.
+/// A polygon that is only such a stretch (a slit) is kept.
+fn remove_spikes(nodes: &mut Vec<BNode>, strays: &dyn Fn(&BNode, &BNode) -> bool) {
+    let shared = |n: &BNode| matches!(n.key, Some(Key::Shared(_)));
+    let back = |a: &BNode, tip: &BNode, b: &BNode| {
+        shared(a) && shared(tip) && a.key == b.key && !strays(a, b)
+    };
+    let mut kept: Vec<BNode> = Vec::with_capacity(nodes.len());
+    for &n in nodes.iter() {
+        if let [.., a, tip] = kept[..]
+            && back(&a, &tip, &n)
+        {
+            kept.pop();
+        } else {
+            kept.push(n);
+        }
+    }
+    // Round the end too: the loop can start on such a stretch.
+    let (mut lo, mut hi) = (0, kept.len());
+    while hi - lo > 4 {
+        if back(&kept[hi - 1], &kept[lo], &kept[lo + 1]) {
+            lo += 1;
+            hi -= 1;
+        } else if back(&kept[hi - 2], &kept[hi - 1], &kept[lo]) {
+            hi -= 2;
+        } else {
+            break;
+        }
+    }
+    if hi - lo >= 3 {
+        *nodes = kept[lo..hi].to_vec();
+    }
+}
+
 /// Twice the signed area of a closed polygon.
 fn signed_area(polygon: &[BNode]) -> f64 {
-    let Some((anchor, tail)) = polygon.split_first() else {
+    area_of(polygon.iter().map(|n| n.uv))
+}
+
+/// Twice the signed area of the closed polygon through `points`.
+fn area_of(mut points: impl Iterator<Item = (f64, f64)>) -> f64 {
+    let Some((u0, v0)) = points.next() else {
         return 0.;
     };
-    let (u0, v0) = anchor.uv;
-    let Some((first, rest)) = tail.split_first() else {
+    let Some(first) = points.next() else {
         return 0.;
     };
     // A fan about the first vertex: the closing term and first term are
     // zero. Translate and reuse each point, without a modulo per edge.
-    let (mut x, mut y) = (first.uv.0 - u0, first.uv.1 - v0);
+    let (mut x, mut y) = (first.0 - u0, first.1 - v0);
     let mut twice = 0.;
-    for node in rest {
-        let (u, v) = (node.uv.0 - u0, node.uv.1 - v0);
+    for point in points {
+        let (u, v) = (point.0 - u0, point.1 - v0);
         twice += x * v - u * y;
         (x, y) = (u, v);
     }
@@ -4085,7 +4205,7 @@ fn place_hole(
         None
     };
     let found = place(hole[0].uv).or_else(|| hole[1..].iter().find_map(|n| place(n.uv)));
-    let (su, sv) = found.ok_or("an inner loop lies outside the face's outer loop")?;
+    let (su, sv) = found.ok_or(HOLE_OUTSIDE)?;
     for p in &mut hole {
         p.uv.0 += su;
         p.uv.1 += sv;
@@ -4138,7 +4258,7 @@ fn strip(
         }
         loops.push(lp);
     }
-    let holes: Vec<Vec<BNode>> = holes.into_iter().map(swap_nodes).collect();
+    let mut holes: Vec<Vec<BNode>> = holes.into_iter().map(swap_nodes).collect();
     let span = |lp: &[BNode]| {
         lp.iter()
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
@@ -4159,7 +4279,7 @@ fn strip(
     };
     // Candidate cuts, spread over the turn at an angle no modelled symmetry is likely to share.
     let margin = 1e-6 * turn;
-    let cut = (0..37)
+    let straight = (0..37)
         .map(|j| 0.123_456_789 * turn / TAU + turn * j as f64 / 37.0)
         .find_map(|c| {
             let ends = [nearest_point(&loops[0], c), nearest_point(&loops[1], c)];
@@ -4192,8 +4312,74 @@ fn strip(
                 hhi + k * turn < lo + turn - margin
             });
             (once && clear).then_some(ends)
-        })
-        .ok_or("no parameter line crosses each of its periodic loops once and misses its holes")?;
+        });
+    // The points strictly inside a cut from `a` to `b`, numbered on from `from`.
+    let line = |a: (f64, f64), b: (f64, f64), from: usize| -> Vec<BNode> {
+        straight_side(sheet, Some(scale), swap(a), swap(b), deflection, angular)
+            .into_iter()
+            .enumerate()
+            .map(|(k, uv)| BNode {
+                uv: swap(uv),
+                point: sheet.value(uv.0, uv.1),
+                key: Some(Key::Cut(from + k)),
+            })
+            .collect()
+    };
+    let slanted = straight.is_none();
+    let mut cut_points = 0;
+    let cut = match straight {
+        Some(cut) => cut,
+        // No parameter line will do (holes all round, or edges winding like a thread): the
+        // shortest clear side joining the loops. Where holes overlapping round the band leave
+        // none, the hole nearest a loop is opened into it by a cut of its own, till one does.
+        None => {
+            let mut tests = MAX_CUT_TESTS;
+            loop {
+                let sides = turned_sides(&loops, &holes, turn);
+                let mut clear = |a: &[BNode], b: &[BNode]| {
+                    clear_side(a, b, &sides, turn, swap(scale), &mut tests)
+                };
+                if let Some((_, i, j, shift)) = clear(&loops[0], &loops[1]) {
+                    break [(i, 0.0), (j, shift)];
+                }
+                let mut best: Option<(ClearSide, usize, usize)> = None;
+                for (h, hole) in holes.iter().enumerate() {
+                    for (l, lp) in loops.iter().enumerate() {
+                        if let Some(side) = clear(lp, hole)
+                            && best.is_none_or(|b| side.0 < b.0.0)
+                        {
+                            best = Some((side, l, h));
+                        }
+                    }
+                }
+                let ((_, i, j, shift), l, h) =
+                    best.ok_or("no cut joins its periodic loops and misses its holes")?;
+                let mut hole = holes.remove(h);
+                for n in &mut hole {
+                    n.uv.0 += shift;
+                }
+                hole.rotate_left(j);
+                // Out from the loop, round the hole with the face on the same side as along the
+                // loop, and back.
+                let height =
+                    |lp: &[BNode]| lp.iter().map(|n| n.uv.1).sum::<f64>() / lp.len() as f64;
+                let below = height(&loops[l]) < height(&loops[1 - l]);
+                if (signed_area(&hole) < 0.0) != below {
+                    hole[1..].reverse();
+                }
+                let out = line(loops[l][i].uv, hole[0].uv, cut_points);
+                cut_points += out.len();
+                let back = out.iter().rev().copied();
+                let around: Vec<BNode> = (out.iter().copied())
+                    .chain(hole.iter().copied())
+                    .chain([hole[0]])
+                    .chain(back)
+                    .chain([loops[l][i]])
+                    .collect();
+                loops[l].splice(i + 1..i + 1, around);
+            }
+        }
+    };
 
     // Each loop from its cut point once round, the end a turn on from the start.
     let rotated: Vec<Vec<BNode>> = [0, 1]
@@ -4216,26 +4402,7 @@ fn strip(
     let (a, b) = (&rotated[0], &rotated[1]);
     // The cut, from a's start to b's start, and the same a turn on. Both sides are one curve
     // in space: each point is one vertex.
-    let line: Vec<BNode> = straight_side(
-        sheet,
-        Some(scale),
-        swap(a[0].uv),
-        swap(b[0].uv),
-        deflection,
-        angular,
-    )
-    .into_iter()
-    .enumerate()
-    .map(|(k, uv)| {
-        let uv = swap(uv);
-        let point = sheet.value(swap(uv).0, swap(uv).1);
-        BNode {
-            uv,
-            point,
-            key: Some(Key::Cut(k)),
-        }
-    })
-    .collect();
+    let line = line(a[0].uv, b[0].uv, cut_points);
     let on = |n: &BNode| BNode {
         uv: (n.uv.0 + turn, n.uv.1),
         ..*n
@@ -4263,7 +4430,7 @@ fn strip(
         polygons.push(place_hole(
             &polygons[0],
             shifted,
-            [None, sheet.period[other]],
+            [slanted.then_some(turn), sheet.period[other]],
         )?);
     }
     Ok(polygons
@@ -4277,6 +4444,111 @@ fn strip(
                 .collect()
         })
         .collect())
+}
+
+/// The side tests one band's slanted cuts may take in all (see `clear_side`): a bound on the
+/// work a face with many holes or long loops can ask for.
+const MAX_CUT_TESTS: usize = 50_000_000;
+
+/// A side between two loops: its length by the triangulation's scale, its points on each and
+/// the whole turns the second loop is moved by.
+type ClearSide = (f64, usize, usize, f64);
+
+/// The sides of loops running once round u and of closed holes.
+fn turned_sides(loops: &[Vec<BNode>], holes: &[Vec<BNode>], turn: f64) -> Vec<[(f64, f64); 2]> {
+    let mut sides = Vec::new();
+    for (lp, on) in loops
+        .iter()
+        .map(|l| (l, turn))
+        .chain(holes.iter().map(|h| (h, 0.0)))
+    {
+        sides.extend(lp.windows(2).map(|w| [w[0].uv, w[1].uv]));
+        if let [first, .., last] = lp[..] {
+            sides.push([last.uv, (first.uv.0 + on, first.uv.1)]);
+        }
+    }
+    sides
+}
+
+/// The shortest side found from a point of `from` to a point of `to`, moved by whole turns,
+/// that meets none of `sides` on any turn but at its ends. The points tried are spread evenly
+/// over each; `tests` is what is left of the side tests allowed.
+fn clear_side(
+    from: &[BNode],
+    to: &[BNode],
+    sides: &[[(f64, f64); 2]],
+    turn: f64,
+    scale: (f64, f64),
+    tests: &mut usize,
+) -> Option<ClearSide> {
+    const TRIED: usize = 64;
+    let picks = |lp: &[BNode]| (0..lp.len()).step_by(lp.len().div_ceil(TRIED).max(1));
+    let mut candidates: Vec<ClearSide> = Vec::new();
+    for i in picks(from) {
+        for j in picks(to) {
+            let (a, b) = (from[i].uv, to[j].uv);
+            let shift = turn * ((a.0 - b.0) / turn).round();
+            let length = ((b.0 + shift - a.0) * scale.0).hypot((b.1 - a.1) * scale.1);
+            candidates.push((length, i, j, shift));
+        }
+    }
+    candidates.sort_by(|x, y| x.0.total_cmp(&y.0).then((x.1, x.2).cmp(&(y.1, y.2))));
+    candidates.into_iter().find(|&(_, i, j, shift)| {
+        let (a, b) = (from[i].uv, to[j].uv);
+        let b = (b.0 + shift, b.1);
+        sides.iter().all(|&[p, q]| {
+            if *tests == 0 {
+                return false;
+            }
+            *tests -= 1;
+            let (lo, hi) = (p.0.min(q.0), p.0.max(q.0));
+            let first = ((a.0.min(b.0) - hi) / turn - 1e-9).ceil() as i64;
+            let last = ((a.0.max(b.0) - lo) / turn + 1e-9).floor() as i64;
+            (first..=last).all(|k| {
+                let on = |r: (f64, f64)| (r.0 + k as f64 * turn, r.1);
+                !sides_meet(a, b, on(p), on(q), scale)
+            })
+        })
+    })
+}
+
+/// Whether the side `p`–`q` meets `a`–`b` anywhere but at an end they share.
+fn sides_meet(
+    a: (f64, f64),
+    b: (f64, f64),
+    p: (f64, f64),
+    q: (f64, f64),
+    scale: (f64, f64),
+) -> bool {
+    let [a, b, p, q] = [a, b, p, q].map(|r| (r.0 * scale.0, r.1 * scale.1));
+    let cross = |o: (f64, f64), x: (f64, f64), y: (f64, f64)| {
+        (x.0 - o.0) * (y.1 - o.1) - (x.1 - o.1) * (y.0 - o.0)
+    };
+    let size = |x: (f64, f64), y: (f64, f64)| (y.0 - x.0).hypot(y.1 - x.1);
+    let near = 1e-9 * (size(a, b) + size(p, q));
+    // The points within `near` of the other side count as on it.
+    let side = |o, x, y| {
+        let c = cross(o, x, y);
+        if c.abs() <= near * size(o, x) {
+            0.0
+        } else {
+            c.signum()
+        }
+    };
+    let same = |x, y| size(x, y) <= near;
+    let shared = |x| same(x, a) || same(x, b);
+    let between = |x: (f64, f64)| {
+        let along = (x.0 - a.0) * (b.0 - a.0) + (x.1 - a.1) * (b.1 - a.1);
+        side(a, b, x) == 0.0 && along > 0.0 && along < size(a, b).powi(2)
+    };
+    match (shared(p), shared(q)) {
+        (true, true) => true,
+        (true, false) => between(q),
+        (false, true) => between(p),
+        (false, false) => {
+            side(a, b, p) * side(a, b, q) <= 0.0 && side(p, q, a) * side(p, q, b) <= 0.0
+        }
+    }
 }
 
 /// The points strictly between `a` and `b` along the straight parameter line joining them (a
@@ -5752,6 +6024,47 @@ mod boundary_tests {
         assert!(
             matches!(Mesher::new(Sheet::new(&surface), (1., 1.), &[crossing], 0.01, None, None), Err(why) if why == CROSSES)
         );
+    }
+
+    #[test]
+    fn a_vertex_used_twice_is_one_place_and_a_way_out_and_back_is_dropped() {
+        let surface = plane();
+        // From the corner (4, 4) to (3, 2) and back, the corner found again with its last digit
+        // out.
+        let again = (4.0, 4.0 - 4.0 * f64::EPSILON);
+        let mut nodes = polygon(
+            &[(0., 0.), (4., 0.), (4., 4.), (3., 2.), again, (0., 4.)],
+            0,
+        );
+        for (i, n) in nodes.iter_mut().enumerate() {
+            n.key = Some(Key::Shared(BoundaryPoint::Vertex(i)));
+        }
+        nodes[4].key = nodes[2].key;
+        nodes[4].point = nodes[2].point;
+        let mesher = |polygons: &[Vec<BNode>]| {
+            Mesher::new(Sheet::new(&surface), (1., 1.), polygons, 0.01, None, None)
+        };
+        assert!(matches!(mesher(&[nodes.clone()]), Err(why) if why == CROSSES));
+        let mut united = vec![nodes.clone()];
+        unite_repeats(&mut united);
+        assert_eq!(united[0][4].uv, united[0][2].uv);
+        assert_eq!(mesher(&united).unwrap().cdt.num_vertices(), 5);
+
+        // Wherever the loop starts.
+        for start in 0..nodes.len() {
+            let mut nodes = nodes.clone();
+            nodes.rotate_left(start);
+            remove_spikes(&mut nodes, &|_, _| false);
+            assert_eq!(nodes.len(), 4, "from {start}");
+            assert!((signed_area(&nodes) - 32.0).abs() < 1e-9, "from {start}");
+        }
+        // A loop that is nothing else is kept.
+        let mut slit = polygon(&[(0., 0.), (1., 0.), (2., 0.), (1., 0.)], 0);
+        for (n, i) in slit.iter_mut().zip([0, 1, 2, 1]) {
+            n.key = Some(Key::Shared(BoundaryPoint::Vertex(i)));
+        }
+        remove_spikes(&mut slit, &|_, _| false);
+        assert_eq!(slit.len(), 4);
     }
 
     #[test]
