@@ -2050,3 +2050,176 @@ fn a_spheroid_over_half_a_turn_meshes_its_own_side_of_the_poles() {
         }
     }
 }
+
+/// A sphere's face all of whose loops are holes (a ball with a flat or a socket on its side): it
+/// is the ball less each hole. With one hole the hole was meshed instead of the face, kept and
+/// unnoticed; with two the face was refused.
+#[test]
+fn a_sphere_with_holes_and_no_outer_loop_is_meshed_as_the_rest_of_the_ball() {
+    // A sphere of radius 5 cut by the planes x = 4 and x = -3, away from its poles, and by one
+    // whose cap reaches over the pole.
+    let entities = [
+        "#100=CARTESIAN_POINT('',(0.,0.,0.))",
+        "#101=DIRECTION('',(0.,0.,1.))",
+        "#102=DIRECTION('',(1.,0.,0.))",
+        "#103=AXIS2_PLACEMENT_3D('',#100,#101,#102)",
+        "#130=SPHERICAL_SURFACE('',#103,5.)",
+        "#110=CARTESIAN_POINT('',(4.,0.,0.))",
+        "#111=AXIS2_PLACEMENT_3D('',#110,#102,#101)",
+        "#112=CIRCLE('',#111,3.)",
+        "#113=CARTESIAN_POINT('',(4.,0.,3.))",
+        "#114=VERTEX_POINT('',#113)",
+        "#115=EDGE_CURVE('',#114,#114,#112,.T.)",
+        "#116=ORIENTED_EDGE('',*,*,#115,.F.)",
+        "#118=EDGE_LOOP('',(#116))",
+        "#117=FACE_BOUND('',#118,.T.)",
+        "#120=CARTESIAN_POINT('',(-3.,0.,0.))",
+        "#121=DIRECTION('',(-1.,0.,0.))",
+        "#123=AXIS2_PLACEMENT_3D('',#120,#121,#101)",
+        "#124=CIRCLE('',#123,4.)",
+        "#125=CARTESIAN_POINT('',(-3.,0.,4.))",
+        "#126=VERTEX_POINT('',#125)",
+        "#128=EDGE_CURVE('',#126,#126,#124,.T.)",
+        "#129=ORIENTED_EDGE('',*,*,#128,.F.)",
+        "#131=EDGE_LOOP('',(#129))",
+        "#127=FACE_BOUND('',#131,.T.)",
+    ];
+    for (bounds, height) in [("#117", 1.0), ("#127", 2.0), ("#117,#127", 3.0)] {
+        let face = format!("#140=ADVANCED_FACE('',({bounds}),#130,.T.)");
+        let mut entities = entities.to_vec();
+        entities.push(&face);
+        let (_, mesh) = mesh_of_face(&entities);
+        let exact = std::f64::consts::TAU * 5.0 * (10.0 - height);
+        let area = mesh.area();
+        assert!((area / exact - 1.0).abs() < 0.01, "{area} for {exact}");
+        let (left, right) = (bounds.contains("127"), bounds.contains("117"));
+        let inside = |p: &V3| (!right || p[0] < 4.0 + 1e-6) && (!left || p[0] > -3.0 - 1e-6);
+        assert!(mesh.points.iter().all(inside));
+    }
+}
+
+/// A ring narrower than its circles' chords sag: every point of the inner circle, as thinned,
+/// lay outside the outer one, and the ring was refused. Its edges are thinned less.
+#[test]
+fn a_ring_narrower_than_its_chords_sag_is_meshed() {
+    let (_, mesh) = mesh_of_face(&[
+        "#100=CARTESIAN_POINT('',(0.,0.,0.))",
+        "#101=DIRECTION('',(0.,0.,1.))",
+        "#102=DIRECTION('',(1.,0.,0.))",
+        "#103=AXIS2_PLACEMENT_3D('',#100,#101,#102)",
+        "#130=PLANE('',#103)",
+        "#112=CIRCLE('',#103,10.)",
+        "#113=CARTESIAN_POINT('',(10.,0.,0.))",
+        "#114=VERTEX_POINT('',#113)",
+        "#115=EDGE_CURVE('',#114,#114,#112,.T.)",
+        "#116=ORIENTED_EDGE('',*,*,#115,.T.)",
+        "#118=EDGE_LOOP('',(#116))",
+        "#117=FACE_OUTER_BOUND('',#118,.T.)",
+        // Its points half a chord on from the outer circle's.
+        "#122=DIRECTION('',(0.998795456205172,0.049067674327418,0.))",
+        "#123=AXIS2_PLACEMENT_3D('',#100,#101,#122)",
+        "#124=CIRCLE('',#123,9.9995)",
+        "#125=CARTESIAN_POINT('',(9.987455164323622,0.490652209437014,0.))",
+        "#126=VERTEX_POINT('',#125)",
+        "#128=EDGE_CURVE('',#126,#126,#124,.T.)",
+        "#129=ORIENTED_EDGE('',*,*,#128,.F.)",
+        "#131=EDGE_LOOP('',(#129))",
+        "#127=FACE_BOUND('',#131,.T.)",
+        "#140=ADVANCED_FACE('',(#117,#127),#130,.T.)",
+    ]);
+    let exact = std::f64::consts::PI * (100.0 - 9.9995 * 9.9995);
+    let area = mesh.area();
+    assert!((area / exact - 1.0).abs() < 0.25, "{area} for {exact}");
+}
+
+/// A cylinder's band with two windows, each nearly all round, their gaps on opposite sides: no
+/// ruling runs from rim to rim clear of both, and the face was refused. It is cut along a
+/// slanted side where one fits, and else with a window opened into the rim first.
+#[test]
+fn a_band_whose_windows_leave_no_ruling_is_meshed() {
+    const RADIUS: f64 = 5.0;
+    // Each window's angles and heights, and the band's height.
+    let far = ([(0.6, 5.6, 1.0, 2.0), (2.0, 7.0, 6.0, 7.0)], 8.0);
+    let near = ([(0.6, 5.6, 1.0, 2.0), (3.7, 8.7, 2.1, 3.1)], 4.0);
+    for (windows, height) in [far, near] {
+        let head = include_str!("fixtures/lemon-rims-from-tips.step");
+        let mut file = head[..head.find("#21=").unwrap()].to_owned();
+        let mut next = 100;
+        let mut add = |entity: String| {
+            next += 1;
+            file += &format!("#{next}={entity};\n");
+            next
+        };
+        let up = add("DIRECTION('',(0.,0.,1.))".into());
+        let x = add("DIRECTION('',(1.,0.,0.))".into());
+        let ruling = add(format!("VECTOR('',#{up},1.)"));
+        let vertex = |add: &mut dyn FnMut(String) -> usize, u: f64, z: f64| {
+            let (px, py) = (RADIUS * u.cos(), RADIUS * u.sin());
+            let p = add(format!("CARTESIAN_POINT('',({px:?},{py:?},{z:?}))"));
+            (p, add(format!("VERTEX_POINT('',#{p})")))
+        };
+        let circle = |add: &mut dyn FnMut(String) -> usize, z: f64| {
+            let p = add(format!("CARTESIAN_POINT('',(0.,0.,{z:?}))"));
+            let frame = add(format!("AXIS2_PLACEMENT_3D('',#{p},#{up},#{x})"));
+            add(format!("CIRCLE('',#{frame},{RADIUS:?})"))
+        };
+        let bound = |add: &mut dyn FnMut(String) -> usize, uses: &[(usize, char)]| {
+            let uses: Vec<_> = uses
+                .iter()
+                .map(|(e, s)| format!("#{}", add(format!("ORIENTED_EDGE('',*,*,#{e},.{s}.)"))))
+                .collect();
+            let edges = add(format!("EDGE_LOOP('',({}))", uses.join(",")));
+            format!("#{}", add(format!("FACE_BOUND('',#{edges},.T.)")))
+        };
+        let mut bounds = Vec::new();
+        for (z, sense) in [(0.0, 'T'), (height, 'F')] {
+            let (_, v) = vertex(&mut add, 0.0, z);
+            let c = circle(&mut add, z);
+            let e = add(format!("EDGE_CURVE('',#{v},#{v},#{c},.T.)"));
+            bounds.push(bound(&mut add, &[(e, sense)]));
+        }
+        for (u0, u1, z0, z1) in windows {
+            let [a, b, c, d] =
+                [(u0, z0), (u1, z0), (u1, z1), (u0, z1)].map(|(u, z)| vertex(&mut add, u, z));
+            let mut side = |p: (usize, usize), q: (usize, usize)| {
+                let line = add(format!("LINE('',#{},#{ruling})", p.0));
+                add(format!("EDGE_CURVE('',#{},#{},#{line},.T.)", p.1, q.1))
+            };
+            let (left, right) = (side(a, d), side(b, c));
+            let [bottom, top] = [(a, b, z0), (d, c, z1)].map(|(p, q, z)| {
+                let c = circle(&mut add, z);
+                add(format!("EDGE_CURVE('',#{},#{},#{c},.T.)", p.1, q.1))
+            });
+            let uses = [(left, 'T'), (top, 'T'), (right, 'F'), (bottom, 'F')];
+            bounds.push(bound(&mut add, &uses));
+        }
+        let origin = add("CARTESIAN_POINT('',(0.,0.,0.))".into());
+        let frame = add(format!("AXIS2_PLACEMENT_3D('',#{origin},#{up},#{x})"));
+        let surface = add(format!("CYLINDRICAL_SURFACE('',#{frame},{RADIUS:?})"));
+        let face = add(format!(
+            "ADVANCED_FACE('',({}),#{surface},.T.)",
+            bounds.join(",")
+        ));
+        file += &format!("#21=OPEN_SHELL('',(#{face}));\nENDSEC;\nEND-ISO-10303-21;\n");
+        let part = haecceity::read_step(file.as_bytes()).unwrap();
+        let mesh = part.mesh(0.01, 0.2).remove(0).unwrap();
+        let exact = RADIUS * (std::f64::consts::TAU * height - 2.0 * 5.0);
+        let area = mesh.area();
+        assert!((area / exact - 1.0).abs() < 0.01, "{area} for {exact}");
+        assert_eq!(mesh.folded_dropped.0, 0);
+        // The cut's two sides are one: every side but the edges' is shared by two triangles.
+        let edge_points = mesh.boundary.iter().flatten().count();
+        assert_eq!(open_sides(&mesh), edge_points);
+    }
+}
+
+/// How many sides of its triangles a face's mesh has used once.
+fn open_sides(mesh: &FaceMesh) -> usize {
+    let mut uses = std::collections::BTreeMap::new();
+    for t in &mesh.triangles {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            *uses.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+        }
+    }
+    uses.values().filter(|&&n| n == 1).count()
+}
