@@ -18,6 +18,8 @@ mod cylindrical_profiles;
 mod effective_surfaces;
 #[path = "evidence.rs"]
 mod evidence;
+#[path = "face_regions.rs"]
+mod face_regions;
 #[path = "fillet_convexity.rs"]
 mod fillet_convexity;
 #[path = "frames.rs"]
@@ -40,6 +42,8 @@ mod mfinstseg;
 mod modelled_threads;
 #[path = "multi_axis_levels.rs"]
 mod multi_axis_levels;
+#[path = "open_notches.rs"]
+mod open_notches;
 #[path = "outer_profiles.rs"]
 mod outer_profiles;
 #[path = "pads.rs"]

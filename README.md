@@ -36,7 +36,7 @@ draftwright-editor's `npm run showcase:render`.*
 [How it's built](#how-its-built) · [Who uses it](#who-uses-it) · [Contributing](#contributing) ·
 [History](#history)
 
-Status: **0.7.6** (2026-12-29). See [CHANGELOG.md](CHANGELOG.md).
+Status: **0.7.7** (2026-12-30). See [CHANGELOG.md](CHANGELOG.md).
 
 ## Results
 
@@ -97,6 +97,9 @@ STEP inputs may be `.step`, `.stp` or gzipped. Commands print JSON; the exit cod
 Read large assemblies one product at a time with `quiddity manifest` and
 `quiddity recognise --manifest`; see [assembly manifests](docs/assemblies.md)
 for range checks, placements, fallback and Python APIs.
+
+From Rust, STL files and other triangle meshes can be recognised too, with estimated sizes: see
+[docs/meshes.md](docs/meshes.md).
 
 ## Output
 

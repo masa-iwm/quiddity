@@ -517,6 +517,11 @@ impl IntegralOrigin {
             self.placement,
         ))
     }
+
+    /// The same placement of a source with its faces cut as this part's are.
+    pub(super) fn with_source(&self, cut: impl FnOnce(&Part) -> Part) -> Self {
+        Self::new(cut(&self.source), self.placement)
+    }
 }
 
 #[cfg(test)]
@@ -1792,7 +1797,7 @@ fn stall_tolerance((lo, hi): (V3, V3)) -> f64 {
 
 /// The other end of the seam from (*u*, *v*), if it stands on one: a side where the surface
 /// closes (`spans`).
-fn across_seam(
+pub(super) fn across_seam(
     (u0, u1, v0, v1): (f64, f64, f64, f64),
     spans: (f64, f64),
     (u, v): (f64, f64),
@@ -3095,7 +3100,7 @@ impl Part {
 
     /// [`Part::face_terms`] as integrated, before the side net: for the integrations and the
     /// net itself.
-    fn raw_face_terms(&self, face: usize) -> Option<[f64; 5]> {
+    pub(crate) fn raw_face_terms(&self, face: usize) -> Option<[f64; 5]> {
         if self.integration_refused(face) {
             return None;
         }
@@ -7751,6 +7756,7 @@ mod tests {
                 loops: Vec::new(),
                 solid: None,
                 pcurves: Vec::new(),
+                rest_of_ball: [false; 2],
             }],
             Vec::new(),
             Vec::new(),

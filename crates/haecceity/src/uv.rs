@@ -45,6 +45,75 @@ fn range<'a>(
         })
 }
 
+/// How near half a ball a face may be before its area can't tell it from the rest, as a share of the
+/// ball: [`share_of_ball`] is that exact.
+const SHARE: f64 = 5e-4;
+
+/// The share of a ball that lies inside the outlines *loops*, by the parity [`FaceDomain`] reads them
+/// with: on meridians all round, the heights between crossings.
+fn share_of_ball(loops: &[UvLoop]) -> f64 {
+    const MERIDIANS: usize = 720;
+    let mut crossed: Vec<Vec<f64>> = vec![Vec::new(); MERIDIANS];
+    let step = TAU / MERIDIANS as f64;
+    for w in loops.iter().flat_map(|lp| lp.points.windows(2)) {
+        let (a, b) = if w[0].0 <= w[1].0 {
+            (w[0], w[1])
+        } else {
+            (w[1], w[0])
+        };
+        // The meridians at (k + 0.5) steps from a, included, to b, not included.
+        let first = (a.0 / step - 0.5).ceil() as i64;
+        // Never more than two turns of them, whatever the points are.
+        for k in (0..=2 * MERIDIANS as i64).map(|k| first.saturating_add(k)) {
+            let u = (k as f64 + 0.5) * step;
+            if u >= b.0 {
+                break;
+            }
+            let v = a.1 + (u - a.0) / (b.0 - a.0) * (b.1 - a.1);
+            crossed[k.rem_euclid(MERIDIANS as i64) as usize].push(v.sin());
+        }
+    }
+    let held: f64 = crossed
+        .iter_mut()
+        .map(|heights| {
+            // From the top down: a place is inside below an odd number of crossings.
+            heights.sort_by(|x, y| y.total_cmp(x));
+            let ends = heights.chunks(2);
+            ends.map(|c| c[0] - c.get(1).copied().unwrap_or(-1.0))
+                .sum::<f64>()
+        })
+        .sum();
+    held / (2 * MERIDIANS) as f64
+}
+
+/// Whether a face lies inside its outlines *loops*, by the parity [`FaceDomain`] reads them with,
+/// or outside: it is to the left of them, to the right where its sense is *reversed*. Places close
+/// beside the outline are asked, all round it. `None` where they don't agree.
+fn beside_the_outline(loops: &[UvLoop], reversed: bool) -> Option<bool> {
+    const ASIDE: f64 = 1e-3;
+    let domain = FaceDomain::new(loops, (true, false));
+    let (mut inside, mut outside) = (0_usize, 0_usize);
+    for lp in loops {
+        for w in lp.points.windows(2).step_by(1 + lp.points.len() / 64) {
+            let (along, up) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
+            let (middle, length) = (0.5 * (w[0].1 + w[1].1), along.hypot(up));
+            // Not along a pole, where the outline is led and no edge is.
+            if length < 1e-9 || middle.abs() > PI / 2.0 - 0.05 {
+                continue;
+            }
+            let aside = if reversed { -ASIDE } else { ASIDE } / length;
+            let at = (0.5 * (w[0].0 + w[1].0) - aside * up, middle + aside * along);
+            if domain.contains(at.0, at.1) {
+                inside += 1;
+            } else {
+                outside += 1;
+            }
+        }
+    }
+    let most = inside.max(outside);
+    (10 * most > 9 * (inside + outside)).then_some(inside > outside)
+}
+
 impl FaceDomain {
     pub fn new(loops: &[UvLoop], periodic: (bool, bool)) -> Self {
         Self::scaled(loops, periodic, [(0.0, 1.0); 2])
@@ -564,7 +633,181 @@ impl Part {
                 }))
             })
             .as_deref()
+            .or_else(|| self.held_domain(face))
+    }
+
+    /// [`Self::domain`], but beside a pole or apex with each edge followed round it: for what the
+    /// face holds and how far it goes, not for its area or mesh.
+    pub(crate) fn held_domain(&self, face: usize) -> Option<&FaceDomain> {
+        self.cache[face]
+            .followed_domain
+            .get_or_init(|| self.followed_domain(face).map(Box::new))
+            .as_deref()
             .or_else(|| self.domain(face))
+    }
+
+    /// The region of a ball's, cone's or torus's face whose boundary passes beside a pole or apex,
+    /// with each edge followed round it on its own curve (#981). Only to tell which points the
+    /// face holds: area, bounds and mesh read [`Self::uv_loops`], which has its samples alone.
+    fn followed_loops(&self, face: usize) -> Option<Vec<UvLoop>> {
+        let surface = &self.faces[face].surface;
+        if !matches!(
+            surface,
+            Surface::Sphere { .. } | Surface::Cone { .. } | Surface::Torus { .. }
+        ) || self.whole_sphere(face)
+            || self.seam_sphere(face)
+            || self.sphere_zone(face).is_some()
+            || self.seam_between_poles(face).is_some()
+        {
+            return None;
+        }
+        let loops = self.uv_loops(face)?;
+        // Beside a pole the outline has points of its own, or long steps between its samples.
+        let swings = |lp: &UvLoop| {
+            lp.sources.iter().any(Option::is_none)
+                || lp.points.windows(2).any(|w| turn(w[0], w[1]) > STEP)
+        };
+        if loops.iter().any(|lp| lp.winds_v) || !loops.iter().any(swings) {
+            return None;
+        }
+        let ends = self.face_edges(face).into_iter().flat_map(|e| {
+            let edge = &self.edges[e];
+            [edge.start, edge.end]
+        });
+        let on = |p: V3| {
+            let at = surface
+                .parameters(p, None)
+                .map(|(u, v)| surface.value(u, v));
+            at.is_some_and(|q| geom::dist(p, q) <= FOLLOWED_STRAY)
+        };
+        let strays = self.edge_deviation(face).iter();
+        if strays.into_iter().any(|&(_, stray)| stray > FOLLOWED_STRAY) || !ends.into_iter().all(on)
+        {
+            return None;
+        }
+        self.compute_uv_loops(face, None, None, true)
+    }
+
+    /// The region inside [`Self::followed_loops`], or outside on a ball that is the rest of them.
+    fn followed_domain(&self, face: usize) -> Option<FaceDomain> {
+        let followed = self.followed_loops(face)?;
+        let f = &self.faces[face];
+        Some(if self.is_rest_of_ball(face, 1) {
+            self.rest_of_ball(face, &followed)
+        } else {
+            FaceDomain::new(&followed, f.surface.periodic())
+        })
+    }
+
+    /// Whether the ball's face was settled as what its outline leaves, and is a ball still: a part can
+    /// be changed after it was read.
+    fn is_rest_of_ball(&self, face: usize, outline: usize) -> bool {
+        let f = &self.faces[face];
+        f.rest_of_ball[outline] && matches!(f.surface, Surface::Sphere { .. })
+    }
+
+    /// What the outlines *loops* leave of a ball.
+    fn rest_of_ball(&self, face: usize, loops: &[UvLoop]) -> FaceDomain {
+        // By parity the ball's two pole lines turn every place over.
+        let line = |v: f64| UvLoop {
+            points: periodic_line(0.0, TAU, v),
+            anchors: Vec::new(),
+            winds_u: false,
+            winds_v: false,
+            sources: Vec::new(),
+        };
+        let mut all = loops.to_vec();
+        all.extend([line(-PI / 2.0), line(PI / 2.0)]);
+        FaceDomain::new(&all, self.faces[face].surface.periodic())
+    }
+
+    /// The part with every ball's face settled that is what its outline leaves of the ball (#933).
+    /// Once, when a file is read: the area it takes can lead through the faces around, which may ask
+    /// for the ball's region themselves. Until then every ball is read from its outline alone.
+    pub(crate) fn settle_balls(mut self) -> Self {
+        let ball = |&face: &usize| matches!(self.faces[face].surface, Surface::Sphere { .. });
+        if !(0..self.faces.len()).any(|face| ball(&face)) {
+            return self;
+        }
+        // Asked of a copy: nothing measured here may outlast a change to the part.
+        let asked = self.fresh_copy();
+        let rest: Vec<(usize, [bool; 2])> = (0..self.faces.len())
+            .filter(ball)
+            .map(|face| {
+                let is_rest = |loops: Option<&[UvLoop]>| {
+                    loops.is_some_and(|loops| asked.ball_is_the_rest(face, loops))
+                };
+                let followed = asked.followed_loops(face);
+                (
+                    face,
+                    [is_rest(asked.uv_loops(face)), is_rest(followed.as_deref())],
+                )
+            })
+            .filter(|&(_, rest)| rest != [false; 2])
+            .collect();
+        if rest.is_empty() {
+            return self;
+        }
+        for (face, rest) in rest {
+            self.faces[face].rest_of_ball = rest;
+        }
+        // What was measured before was measured on the other piece.
+        self.fresh_copy()
+    }
+
+    /// Whether a ball's face without a seam is what its outline leaves of the ball, not what lies
+    /// inside it: the outline alone encloses the piece cut away where it doesn't part the ball's
+    /// poles. The face's area tells, which its edges and sense give and never its own region. Where
+    /// the two pieces are alike within [`SHARE`], the outline's direction does.
+    fn ball_is_the_rest(&self, face: usize, loops: &[UvLoop]) -> bool {
+        let f = &self.faces[face];
+        let Surface::Sphere { radius, .. } = f.surface else {
+            return false;
+        };
+        let edges = || f.loops.iter().flat_map(|lp| &lp.edges);
+        if loops.len() != f.loops.len()
+            || edges().next().is_none()
+            || edges().any(|&(e, _)| edges().filter(|&&(other, _)| other == e).count() > 1)
+        {
+            return false;
+        }
+        // An outline is followed in steps of far less than a turn. What isn't a number, or leaps, is no
+        // outline to add up.
+        let mut steps = loops.iter().flat_map(|lp| lp.points.windows(2));
+        if !steps.all(|w| {
+            let numbers = [w[0].0, w[0].1, w[1].0, w[1].1];
+            numbers.iter().all(|x| x.is_finite()) && (w[1].0 - w[0].0).abs() <= 2.0 * TAU
+        }) {
+            return false;
+        }
+        let inside = share_of_ball(loops);
+        let other = |right: f64| (inside - right).abs() > (1.0 - inside - right).abs();
+        // First without the area, which costs far more: the outline's own, with its direction. A
+        // point at a pole, a loop without an edge, has none.
+        let round: f64 = loops
+            .iter()
+            .zip(&f.loops)
+            .filter(|(_, own)| !own.edges.is_empty())
+            .flat_map(|(lp, _)| lp.points.windows(2))
+            .map(|w| (w[1].0 - w[0].0) * 0.5 * (w[0].1.sin() + w[1].1.sin()))
+            .sum();
+        let left = -round / (2.0 * TAU);
+        let alike = |right: f64| (2.0 * right - 1.0).abs() <= 2.0 * SHARE;
+        let left = if f.reversed { -left } else { left }.rem_euclid(1.0);
+        if !alike(left) && !other(left) {
+            return false;
+        }
+        let Some([area, ..]) = self.raw_face_terms(face) else {
+            return false;
+        };
+        let right = area.abs() / (4.0 * PI * radius * radius);
+        let rest = if alike(right) {
+            beside_the_outline(loops, f.reversed) == Some(false)
+        } else {
+            other(right)
+        };
+        // Last, for it costs the most: whether the faces around bear the area out.
+        rest && self.face_mass(face).is_some()
     }
 
     pub(super) fn domain_on<'a>(
@@ -660,6 +903,9 @@ impl Part {
                             })
                             .collect();
                         return Some(FaceDomain::new(&placed, (pu, pv)));
+                    }
+                    if boundary.is_none() && self.is_rest_of_ball(face, 0) {
+                        return Some(self.rest_of_ball(face, loops));
                     }
                     return Some(FaceDomain::new(loops, (pu, pv)));
                 };
@@ -875,7 +1121,7 @@ impl Part {
     ) -> Option<&'a [UvLoop]> {
         let cache = boundary.map_or(&self.cache[face].uv_loops, |b| &b.loops);
         cache
-            .get_or_init(|| self.compute_uv_loops(face, boundary, None))
+            .get_or_init(|| self.compute_uv_loops(face, boundary, None, false))
             .as_deref()
     }
 
@@ -891,7 +1137,7 @@ impl Part {
                 // differ even when the set of selected topological edges is identical.
                 if matches!(chosen.samples, std::borrow::Cow::Owned(_)) {
                     return self
-                        .compute_uv_loops(face, None, Some(selected))
+                        .compute_uv_loops(face, None, Some(selected), false)
                         .map(std::borrow::Cow::Owned);
                 }
                 key.push(edge);
@@ -900,13 +1146,13 @@ impl Part {
         let (cached_key, loops) = self.cache[face].mesh_loops.get_or_init(|| {
             (
                 key.clone(),
-                self.compute_uv_loops(face, None, Some(selected)),
+                self.compute_uv_loops(face, None, Some(selected), false),
             )
         });
         if &key == cached_key {
             return loops.as_deref().map(std::borrow::Cow::Borrowed);
         }
-        self.compute_uv_loops(face, None, Some(selected))
+        self.compute_uv_loops(face, None, Some(selected), false)
             .map(std::borrow::Cow::Owned)
     }
 
@@ -915,6 +1161,7 @@ impl Part {
         face: usize,
         boundary: Option<&DeclaredBoundary>,
         mesh: Option<&dyn Fn(usize) -> Option<&'a crate::mesh::MeshEdge<'a>>>,
+        follow: bool,
     ) -> Option<Vec<UvLoop>> {
         let f = &self.faces[face];
         let (pu, pv) = f.surface.periodic();
@@ -1178,7 +1425,9 @@ impl Part {
                 f.surface,
                 Surface::Sphere { .. } | Surface::Cone { .. } | Surface::Torus { .. }
             ) {
-                let (raw, placed) = route_singular_points(&f.surface, raw, f.reversed);
+                let resolved =
+                    follow && self.resolve_turns(face, lp, &mut raw, &mut origin, &mut firsts);
+                let (raw, placed) = route_singular_points(&f.surface, raw, f.reversed, resolved);
                 (raw, Some(placed))
             } else {
                 // These carriers have no singular-v routing. Their existing
@@ -1312,6 +1561,139 @@ impl Part {
             }
         }
         Some(loops)
+    }
+
+    /// Take more points from an edge where two of its samples lie far apart in angle round a pole
+    /// or apex that it passes beside: the side it passes on is the curve's to tell, not the
+    /// chord's, which can lie on the other (#981). Whether every such turn was followed; not so
+    /// where an edge runs through the point itself, or as near as it strays from the surface.
+    fn resolve_turns(
+        &self,
+        face: usize,
+        lp: &Loop,
+        raw: &mut Vec<(f64, f64)>,
+        origin: &mut Vec<Option<(usize, usize)>>,
+        firsts: &mut Vec<usize>,
+    ) -> bool {
+        let surface = &self.faces[face].surface;
+        // All of the loop or nothing: with one turn left to guess, the rest is no better known.
+        let (mut points, mut from, mut starts) = (raw.clone(), origin.clone(), firsts.clone());
+        let ends = lp.edges.iter().flat_map(|&(e, _)| {
+            let edge = &self.edges[e];
+            [(e, edge.start), (e, edge.end)]
+        });
+        if !ends
+            .into_iter()
+            .all(|(e, p)| self.clear_of_pole(face, e, p) && !self.ends_at_pole(face, p))
+        {
+            return false;
+        }
+        let mut k = 0;
+        while k + 1 < points.len() {
+            k += 1;
+            if turn(points[k - 1], points[k]) <= STEP {
+                continue;
+            }
+            let (Some((place, i)), Some((other, j))) = (from[k - 1], from[k]) else {
+                continue;
+            };
+            if place != other || i.abs_diff(j) != 1 {
+                continue;
+            }
+            let (between, followed) = self.between_samples(face, lp.edges[place].0, i, j);
+            if !followed {
+                return false;
+            }
+            let n = between.len();
+            let between = between.iter().filter_map(|&p| surface.parameters(p, None));
+            points.splice(k..k, between.collect::<Vec<_>>());
+            from.splice(k..k, std::iter::repeat_n(None, n));
+            starts
+                .iter_mut()
+                .filter(|first| **first >= k)
+                .for_each(|first| *first += n);
+            k += n;
+        }
+        (*raw, *origin, *firsts) = (points, from, starts);
+        true
+    }
+
+    /// Whether an edge that ends at *p* ends at a pole of *face*'s ball or an apex of its torus,
+    /// though a file's few decimals leave it a little beside: there its angle is noise.
+    fn ends_at_pole(&self, face: usize, p: V3) -> bool {
+        let surface = &self.faces[face].surface;
+        let (Surface::Sphere { radius: size, .. } | Surface::Torus { minor: size, .. }) = surface
+        else {
+            return false;
+        };
+        let Some((u, v)) = surface.parameters(p, None) else {
+            return true;
+        };
+        surface
+            .singular_v(v)
+            .is_some_and(|pole| geom::dist(p, surface.value(u, pole)) < 2e-3 + 1e-3 * size)
+    }
+
+    /// Whether *p*, on edge *e*, lies further from *face*'s pole or apex than coordinates are
+    /// trusted to and than the edge strays from the surface: its angle there means something.
+    fn clear_of_pole(&self, face: usize, e: usize, p: V3) -> bool {
+        let surface = &self.faces[face].surface;
+        let Some((u, v)) = surface.parameters(p, None) else {
+            return false;
+        };
+        surface.singular_v(v).is_none_or(|pole| {
+            let deviations = self.edge_deviation(face).iter();
+            let stray = deviations
+                .filter(|d| d.0 == e)
+                .fold(0.0, |s: f64, d| s.max(d.1));
+            geom::dist(p, surface.value(u, pole)) > geom::COORD_FLOOR + 2.0 * stray
+        })
+    }
+
+    /// Points of edge *e* between its samples *i* and *j*, next to each other, in that order: as
+    /// many as it takes for each step round *face*'s axis to be small, and whether it was.
+    pub(crate) fn between_samples(
+        &self,
+        face: usize,
+        e: usize,
+        i: usize,
+        j: usize,
+    ) -> (Vec<V3>, bool) {
+        let surface = &self.faces[face].surface;
+        let (edge, curve) = (&self.edges[e], &self.edges[e].curve);
+        let at = |t: f64| {
+            let p = curve.value(t);
+            Some((t, p, surface.parameters(p, None)?))
+        };
+        let (t0, t1) = (
+            curve.parameter(edge.samples[i]),
+            curve.parameter(edge.samples[j]),
+        );
+        let t1 = curve
+            .period()
+            .map_or(t1, |period| t1 - ((t1 - t0) / period).round() * period);
+        let (Some(first), Some(last)) = (at(t0), at(t1)) else {
+            return (Vec::new(), false);
+        };
+        let (mut out, mut followed) = (Vec::new(), true);
+        let mut stack = vec![(first, last, 0)];
+        while let Some((a, b, depth)) = stack.pop() {
+            if out.len() > MOST_POINTS {
+                return (Vec::new(), false);
+            }
+            let small = turn(a.2, b.2) <= STEP;
+            let middle = at(0.5 * (a.0 + b.0))
+                .filter(|m| !small && depth < 48 && self.clear_of_pole(face, e, m.1));
+            if let Some(m) = middle {
+                stack.push((m, b, depth + 1));
+                stack.push((a, m, depth + 1));
+            } else {
+                followed &= small;
+                out.push(b.1);
+            }
+        }
+        out.pop();
+        (out, followed)
     }
 
     /// `BRepTools::UVBounds` — (u_first, u_last, v_first, v_last) of the face's trimmed range.
@@ -1899,6 +2281,7 @@ fn route_singular_points(
     surface: &Surface,
     raw: Vec<(f64, f64)>,
     reversed: bool,
+    resolved: bool,
 ) -> (Vec<(f64, f64)>, Vec<Option<usize>>) {
     let n = raw.len();
     let singular: Vec<bool> = raw
@@ -1959,6 +2342,16 @@ fn route_singular_points(
         let v = surface.singular_v(raw[start].1).expect("a singular sample");
         let (ua, ub) = (raw[before].0, raw[after].0);
         let mut ub = geom::nearest_turn(ub, ua);
+        if resolved {
+            // The samples follow the boundary round the pole: it turns as far as they do.
+            let steps = (start + n - 1..i + n).map(|k| (raw[k % n].0, raw[(k + 1) % n].0));
+            ub = ua
+                + steps
+                    .map(|(a, b)| geom::nearest_turn(b, a) - a)
+                    .sum::<f64>();
+            out.extend(periodic_line(ua, ub, v));
+            continue;
+        }
         let gap = |ub: f64| (regular_turn + ub - ua).abs();
         let unambiguous = runs == 1
             && (gap(ub + TAU) - gap(ub)).abs() > 1e-6
@@ -2205,6 +2598,21 @@ fn close_through_collapsed_side(
     lp.points.push(first);
 }
 
+/// The furthest, in radians, that two neighbouring points of an edge may lie apart round a pole.
+const STEP: f64 = 0.5;
+/// An edge is followed round a pole only in a face whose edges, ends included, all lie this near its
+/// surface, mm: what coordinates are trusted to. In a file with few decimals they lie further off,
+/// and the side an edge passes a pole on is noise.
+const FOLLOWED_STRAY: f64 = geom::COORD_FLOOR;
+/// The most points taken between two samples of an edge to follow it round a pole. Halving gets
+/// past the nearest pass that can be told, 1e-7 mm beside the pole of a ball of 100 m, in under a
+/// hundred; an edge that needs more doesn't lie on the surface, and would never end.
+const MOST_POINTS: usize = 256;
+
+fn turn(a: (f64, f64), b: (f64, f64)) -> f64 {
+    (geom::nearest_turn(b.0, a.0) - a.0).abs()
+}
+
 /// Points along a constant-v line from u `a` to `b`, short enough that no segment spans half a
 /// period — containment wraps each segment to the nearest turn, which a long one would defeat.
 fn periodic_line(a: f64, b: f64, v: f64) -> Vec<(f64, f64)> {
@@ -2238,6 +2646,67 @@ fn into_period(c: f64, periodic: bool) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    /// Settling the balls of a part must come to an end whatever its edges hold (#933).
+    #[test]
+    fn a_ball_with_a_broken_outline_is_left_as_read() {
+        let file = std::path::Path::new("tests/fixtures/bead_of_circles.step");
+        let part = crate::read_step_file(file).unwrap();
+        let ball = (part.faces.iter())
+            .position(|f| matches!(f.surface, Surface::Sphere { .. }))
+            .unwrap();
+        assert!(part.faces[ball].rest_of_ball[0]);
+        let edge = part.face_edges(ball)[0];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, 0.0] {
+            for axis in 0..3 {
+                let mut broken = part.fresh_copy();
+                broken.faces[ball].rest_of_ball = [false; 2];
+                let half = broken.edges[edge].samples.len() / 2;
+                broken.edges[edge].samples[half][axis] = bad;
+                broken.settle_balls();
+            }
+        }
+        // Without its outline the face is the whole ball, inside and out.
+        let mut whole = part.fresh_copy();
+        for lp in &mut whole.faces[ball].loops {
+            lp.edges.clear();
+        }
+        let all = |part: &Part| {
+            let domain = part.domain(ball).unwrap();
+            let at = |k: i32| (f64::from(k % 7) - 3.0, f64::from(k / 7 - 5) * 0.29);
+            (0..77)
+                .filter(|&k| domain.contains(at(k).0, at(k).1))
+                .count()
+        };
+        assert_eq!(all(&whole), 77);
+        assert!((1..77).contains(&all(&part)));
+        // Reading leaves nothing measured behind, so a change to the part is seen.
+        for name in ["ball_with_a_pit", "flat_and_bore", "bead_of_circles"] {
+            let file = format!("tests/fixtures/{name}.step");
+            let read = crate::read_step_file(std::path::Path::new(&file)).unwrap();
+            assert!(read.master_deviations.get().is_none(), "{name}");
+            for cache in &read.cache {
+                assert!(!matches!(cache.declared.get(), Some(Some(_))), "{name}");
+                assert!(cache.domain.get().is_none(), "{name}");
+            }
+        }
+        // The sum itself ends too.
+        for u in [f64::NAN, f64::INFINITY, 1e300, -1e300] {
+            for pair in [
+                [(0.0, 0.0), (u, 0.5)],
+                [(u, 0.0), (0.0, 0.5)],
+                [(u, 0.0), (u, 0.5)],
+            ] {
+                super::share_of_ball(&[super::UvLoop {
+                    points: pair.to_vec(),
+                    anchors: Vec::new(),
+                    winds_u: false,
+                    winds_v: false,
+                    sources: Vec::new(),
+                }]);
+            }
+        }
+    }
+
     #[test]
     fn analytic_mapping_preserves_order_and_all_coordinate_bits() {
         use crate::geom::Frame;

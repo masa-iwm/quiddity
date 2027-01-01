@@ -239,6 +239,16 @@ first, using the same step reading and spotface rule as the near-side fields. Ab
 when empty. Their cylinder faces are defining faces of the hole. They appear in
 fingerprints as `far_steps.count` and `far_steps.<i>.diameter` / `.depth`.
 
+### The unrounded depth (`exact_depth`, For #968)
+
+A hole, and each `cbore`, `spotface`, `outer_steps` and `far_steps` item on it, carries
+`exact_depth` beside `depth`: the same span along the hole's axis, unrounded. It leaves out a
+mouth chamfer or countersink, and the tip of a drill point, as `depth` does, so it is not the depth
+from the surface to the very bottom. Use it to measure or to make the hole. Its last digits can change when a part is moved or turned, so
+compare it within a tolerance. `depth` and its two decimals are unchanged, and only `depth`
+decides whether two holes are alike: fingerprints, correspondence and patterns don't read
+`exact_depth`. It is absent in records written before 0.7.8.
+
 ## Faces of nested hole sub-records (specify-core #180)
 
 `cbore`, `spotface`, each `outer_steps` and `far_steps` item and `csink` on a hole carry an optional
@@ -1900,6 +1910,21 @@ additive family `slot_refusals` carries
 faces through the existing discovery-refusal contract. It adds no fingerprint. Schema `/6` is
 unchanged, following the other additive discovery-refusal families. A pocket group that chains
 is still left out without a record.
+
+## Arms of a slot are joined only over an empty gap (#998)
+
+Where something crosses a slot, its walls are in two pieces, and each pair gives an arm. Two arms
+in line, of one width and one depth, are one slot if the gap between them holds no material at
+all. Before, up to 1% of the gap could be material. No reason for that number was recorded, and at
+such a limit the last digits decide, so a part could read differently after it was moved.
+
+The gap is asked as a box between the side walls, over the whole depth of both arms, drawn in by
+0.001 mm at the floor, the mouth and the ends. In a file with few decimals the walls of one slot lean
+and miss each other by about as much, so nearer than that no floor can be told from rounding. Where
+the volume has no answer so close to the floor, it is asked once more 0.1 mm off the floor and the
+mouth. Across the width it is drawn in by 0.1 mm on either side (at most a quarter of the width),
+because an arm's width is rounded and its walls may lean a little. A rib that thin along a side wall
+is not seen.
 
 ## Hole patterns are found per solid (#737)
 
