@@ -517,7 +517,10 @@ pub fn map_features(
     let source = features.into();
     let motion = motion.compose(&source.motion);
     let published = motion.aligned_within(source.reach);
-    carry_both(source.features, &published, &motion, source.reach)
+    let mut mapped = carry_both(source.features, &published, &motion, source.reach);
+    mapped.fingerprinted.owners.clone_from(&source.owners);
+    mapped.features.owners = source.owners;
+    mapped
 }
 
 /// *features* published through *published*, and carried as found through *exact*.
@@ -1237,6 +1240,7 @@ fn hole(out: &mut Out, r: HoleRecord) -> HoleRecord {
         location,
         diameter,
         depth,
+        exact_depth,
         bottom,
         cbore,
         spotface,
@@ -1253,6 +1257,7 @@ fn hole(out: &mut Out, r: HoleRecord) -> HoleRecord {
         location: out.placed_point(location),
         diameter,
         depth,
+        exact_depth,
         bottom,
         cbore: cbore.map(counterbore),
         spotface: spotface.map(counterbore),
@@ -1806,6 +1811,7 @@ fn edge_open_prismatic_recess(
             OpenPolygonalSection {
                 wall_chain,
                 opening: OpenSectionOpening { start, end },
+                square,
             },
     } = r;
     let i = index(axis);
@@ -1824,6 +1830,7 @@ fn edge_open_prismatic_recess(
         section: OpenPolygonalSection {
             wall_chain,
             opening: OpenSectionOpening { start, end },
+            square,
         },
     }
 }
@@ -3034,11 +3041,13 @@ fn counterbore(c: CounterBore) -> CounterBore {
     let CounterBore {
         diameter,
         depth,
+        exact_depth,
         faces,
     } = c;
     CounterBore {
         diameter,
         depth,
+        exact_depth,
         faces,
     }
 }

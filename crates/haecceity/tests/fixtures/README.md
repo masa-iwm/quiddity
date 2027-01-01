@@ -137,7 +137,8 @@ z = minor, a nose in its tip; an apple (major > 0) and a lemon (major < 0) are w
 is a dome in a 120 mm cube. `turned` ones are turned and moved off the axes. Exact inside:
 `(rho − major)² + z² < minor²`, and what lies under a dome's upper disk.
 The `whole_*` ones are one face, bounded by its seam from pole to pole, and turned; two are written
-with six decimals, as is `thin_cap_6_decimals`, a ball cap of less than 0.02 rad on its disk.
+with six decimals, as is `thin_cap_6_decimals`, a ball cap of less than 0.02 rad on its disk. So is
+`ball_with_flats_6_decimals`, a ball cut by planes.
 
 For #786, `band_with_pole_seams` in `tests/side_net.rs` generates both senses from those
 synthetic `cylsphband_1.5_two_*` files. It adds a meridian traversed both ways from each
@@ -713,6 +714,14 @@ the library.
 Two rectangular tubes with rounded corners are mitred and overlap at the corner. The volume they share,
 472.599284 mm³, was found by integration outside the library.
 
+`ball_bored_askew.step`, `bar_into_the_bored_ball.step`: original STEP fixtures under Apache-2.0, written by
+scripts for #954 (the bar with Open CASCADE). A ball of radius 10 mm with a bore of radius 1.8 mm,
+written with two circles and no seam, and a bar that reaches into it. They share about 46.6 mm³.
+
+`wire_grid_dipping_into_a_frame.step.gz`: an original STEP fixture under Apache-2.0, written by a script
+with Open CASCADE for #954. Seven crossed wires of radius 1.5 mm, one body, dip 0.1 mm into a flat frame
+2 mm thick. They share 15.181944383824 mm³: a circle segment 0.1 mm high along 210 mm in all.
+
 `touching/`: original STEP fixtures under Apache-2.0, made by a script with Open CASCADE for #954. Each
 has two solids that touch in many places and share nothing: an equal pipe tee in a block shaped
 round it, a tab with shoulders in a slot with round ends, and a block that fills another's cavity.
@@ -720,10 +729,55 @@ In `wire_under_a_face.step.gz` a wire 0.0008 mm thick lies just under the top of
 In `thin_rod_under_a_face.step.gz` it is a rod 0.003 mm thick.
 The rod of `rod_with_round_cut_ends.step.gz`, of radius 5 mm, lies 2e-5 mm deep in a block; its ends are
 cut round, and no sample point of its edges lies as low.
-In `small_tee.step.gz` and `split_rod.step.gz` two small solids only touch, but that can't be shown.
+In `small_tee.step.gz` and `split_rod.step.gz`, a rod on a block with its side split into three faces, two
+small solids only touch. For the tee, turned out of the axes, that can't be shown.
 The rods of `crossed_rods.step.gz`, of radius 5 and 3 mm at a right angle, are 1e-5 mm into each other.
+In `chamfered_nut_on_a_rod.step.gz` a rod with a round head fills the bore of a hexagon nut whose corners
+and bore are cut by cones. In `grooved_ring_clear_of_a_plate.step.gz` a ring of radius 16.8 mm with a round
+groove stands in the middle of a plate's hole of radius 26 mm. Neither pair shares anything.
 
 `second_meeting/`: pairs of original STEP fixtures under Apache-2.0, written by scripts for #861. The
 two solids cross at one place and meet slightly at another. In the `cylinders` pairs a box has two
 pins; `cone` and `ball` have such a face near the crossing, `ball_elsewhere` has its ball away from
 it.
+
+`sharp_cone.step` and `leaning_ball.step`: original STEP fixtures under Apache-2.0, made by a script
+from the dimensions in #982, the cone with Open CASCADE: a cone that ends in a point and a whole ball,
+both leaning. `quarter_ball.step`: an original STEP fixture under
+Apache-2.0, made by a script with Open CASCADE for #982: a quarter of a ball of radius 10.7148 mm,
+cut along two meridians.
+
+`ball_cut_beside_its_pole.step.gz`, `ball_piece_beside_its_pole.step.gz` and
+`ball_cut_through_its_pole.step.gz`: original STEP fixtures under Apache-2.0, made by a script with
+Open CASCADE for #982: balls of radius 3 and 25 mm cut by a plane 0.01 and 0.001 mm beside the axis,
+and by one that leans 20 degrees and goes through the pole. `ball_beside_rod.step.gz` (#981) is
+brep-conformance 3.1.0 (MIT/Apache-2.0, synthetic) case `booleans/overlap/ball-and-rod-off-axis`, file
+`ball-beside-rod-aac6c3c7be12ce8f.e51f413aca185837.step`, unchanged but compressed: what a ball of
+radius 2 and a cylinder of radius 3 mm share, whose wall passes 0.000001 mm beside both poles.
+`cone_cut_below_its_tip.step.gz`: an original STEP fixture under Apache-2.0, made by a script with
+Open CASCADE for #982: a cone cut off 0.0001 mm below its tip.
+`ball_with_a_flat_five_decimals.step`: an original STEP fixture under Apache-2.0, made by a script with
+Open CASCADE for #982: a ball of radius 10 mm with a flat, its numbers rounded to 5 decimals, so that
+its seam ends a little beside the poles. `half_ball_two_decimals.step`,
+`tiny_ball_with_a_bore_one_decimal.step.gz` and `tiny_ball_with_a_bore_one_decimal_2.step.gz` are from
+the same script: half a ball of radius 3.06 mm, points and directions at 2 decimals, and two balls of
+radius 0.05 mm with a bore, points at 1 decimal, where an edge has collapsed onto the centre.
+
+`closed_tube.step` and `turned_bulb.step`: original STEP fixtures under Apache-2.0, made by a script
+with Open CASCADE for #994: a loft through three closed splines, about 20 mm across, and a spline
+turned round an axis it doesn't meet, about 25 mm high.
+
+`knob_across.step`, `knob_with_a_seam.step`, `flat_across.step` and `ball_on_two_stems.step`: original
+STEP fixtures under Apache-2.0, made by a script with Open CASCADE for #999: a ball of radius 5 mm with
+a stem of radius 2 mm, with a flat 3 mm below its centre, and with a stem on either side. The ball's
+axis lies across the stem or flat. Only the one with a seam has an edge from pole to pole. `dome_beside_a_pole.step`
+is such a ball cut off 0.09 mm above its centre: the rim passes a degree beside the ball's poles.
+
+`bead_of_circles.step`, `flat_of_a_circle.step` and `half_ball_of_a_circle.step`: original STEP
+fixtures under Apache-2.0, written by a script for #933: a ball of radius 5 mm with a bore of radius
+2 mm, with a flat 3 mm above its centre, and half of it. The ball's face is bounded by circles alone,
+and its axis lies across the bore or flat. `flat_and_bore.step`, made by a script with Open CASCADE,
+has that flat and bore together, and a point at one pole of the ball instead of an edge between them.
+`half_a_ball_between_flats.step` lies between two flats 2.5 mm above and below the centre, which leave
+exactly half the ball's surface. `ball_with_a_pit.step`, made by a script with Open CASCADE, has a
+rounded pit, a turned spline, from the top to 0.5 mm above the centre, and a flat 3 mm below it.

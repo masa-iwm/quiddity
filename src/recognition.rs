@@ -135,6 +135,10 @@ pub struct RecognitionDocument {
     /// ([`crate::RecognitionOptions::integration_budget`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<Budget>,
+    /// Whether any face was fitted to a triangle mesh ([`crate::mesh`]), so that sizes and
+    /// positions of the records on it are estimated. Never so for a part recognised as read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mesh_estimated: bool,
 }
 
 /// The caller's per-face integration budget and the faces it refused (each also published as
@@ -635,6 +639,30 @@ pub(crate) fn working_families(features: &Features) -> Vec<(String, Vec<Value>)>
 /// The document of *recognition*, a part of *face_count* faces: each record with its
 /// fingerprint's faces (or source evidence's defining faces for a refusal).
 pub fn document(recognition: &Recognition, face_count: usize) -> RecognitionDocument {
+    let marked = |face: usize| recognition.estimated_faces.get(face) == Some(&true);
+    let Some(copy) = &recognition.copy else {
+        return recognised_document(recognition, face_count, marked);
+    };
+    // Made on the copy, by its numbers, and put back as a whole. A region has its face's mark.
+    let made = recognised_document(&copy.recognition, copy.part.faces.len(), |region| {
+        marked(copy.owners.of(region))
+    });
+    RecognitionDocument {
+        source_sha256: recognition.source_sha256.clone(),
+        mesh_estimated: recognition.estimated_faces.contains(&true),
+        input_repairs: recognition.input_repairs.clone(),
+        bodies: recognition.bodies.clone(),
+        budget: budget(recognition),
+        ..copy.owners.document(made, face_count)
+    }
+}
+
+/// [`document`] of the faces recognition worked on.
+fn recognised_document(
+    recognition: &Recognition,
+    face_count: usize,
+    marked: impl Fn(usize) -> bool,
+) -> RecognitionDocument {
     let working = recognition.features.working();
     let faces: BTreeMap<&str, &Vec<usize>> = recognition
         .fingerprints
@@ -643,7 +671,7 @@ pub fn document(recognition: &Recognition, face_count: usize) -> RecognitionDocu
         .map(|f| (f.id.as_str(), &f.faces))
         .collect();
     let mut records = Vec::new();
-    let families = recognition.features.families();
+    let families = recognition.features.recognised_families();
     for (family, list) in &families {
         for (n, record) in list.iter().enumerate() {
             let id = format!("{family}/{n}");
@@ -708,6 +736,15 @@ pub fn document(recognition: &Recognition, face_count: usize) -> RecognitionDocu
                 all.extend(&faces);
                 sorted(&all)
             };
+            // On fitted faces nothing is proved of the part itself, only of what was fitted.
+            let estimated = |f: &usize| marked(*f);
+            let status = record_status(&recognition.features, family, n, parameters, &families);
+            let evidence_status = match status {
+                EvidenceStatus::Verified if faces.iter().any(estimated) => {
+                    EvidenceStatus::EstimatedFromMesh
+                }
+                status => status,
+            };
             records.push(Record {
                 record_type: ty.into(),
                 members,
@@ -715,13 +752,7 @@ pub fn document(recognition: &Recognition, face_count: usize) -> RecognitionDocu
                 faces,
                 id,
                 family: family.clone(),
-                evidence_status: record_status(
-                    &recognition.features,
-                    family,
-                    n,
-                    parameters,
-                    &families,
-                ),
+                evidence_status,
                 parameters: parameters.clone(),
             });
         }
@@ -760,16 +791,21 @@ pub fn document(recognition: &Recognition, face_count: usize) -> RecognitionDocu
         run_mode: working.run_mode,
         input_repairs: recognition.input_repairs.clone(),
         bodies: recognition.bodies.clone(),
-        budget: recognition.budget.clone().map(|mut budget| {
-            budget.frame_refused = matches!(
-                recognition.frame,
-                RecordFrame::Refused {
-                    reason: crate::frames::FrameRefusal::IntegrationBudget
-                }
-            );
-            budget
-        }),
+        budget: budget(recognition),
+        mesh_estimated: recognition.estimated_faces.contains(&true),
     }
+}
+
+/// The caller's integration budget, and whether the frame was refused for it.
+fn budget(recognition: &Recognition) -> Option<Budget> {
+    let mut budget = recognition.budget.clone()?;
+    budget.frame_refused = matches!(
+        recognition.frame,
+        RecordFrame::Refused {
+            reason: crate::frames::FrameRefusal::IntegrationBudget
+        }
+    );
+    Some(budget)
 }
 
 /// *faces* ascending, each once.

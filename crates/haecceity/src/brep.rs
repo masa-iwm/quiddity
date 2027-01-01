@@ -9,6 +9,9 @@ use super::geom::{self, Bounds, Curve, Surface, V3};
 use super::sampling::{edge_interval, extremes_along, sampled_extremes};
 use super::uv::{FaceDomain, UvLoop, touches_singular_point};
 
+mod regions;
+pub use regions::{FaceRegions, UnclearLoops};
+
 const AXES: [V3; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
 #[derive(Clone, Debug)]
@@ -80,6 +83,9 @@ pub struct Face {
     /// sizes a face's parameter range from its pcurves, not from the 3D edges (which may sit
     /// off the surface within tolerance), so [`Part::uv_bounds`] uses them where given.
     pub pcurves: Vec<(usize, Pcurve)>,
+    /// Whether a ball's face is what its outline leaves of the ball, not what lies inside it
+    /// ([`Part::settle_balls`]): for the outline from its samples, and followed beside a pole.
+    pub(crate) rest_of_ball: [bool; 2],
 }
 
 impl Face {
@@ -92,6 +98,7 @@ impl Face {
             loops,
             solid: None,
             pcurves: Vec::new(),
+            rest_of_ball: [false; 2],
         }
     }
 }
@@ -395,6 +402,9 @@ pub(super) struct FaceCache {
     pub(super) uv_loops: OnceLock<Option<Vec<UvLoop>>>,
     pub(super) domain: OnceLock<Option<FaceDomain>>,
     pub(super) closed_domain: OnceLock<Option<Box<FaceDomain>>>,
+    pub(super) followed_domain: OnceLock<Option<Box<FaceDomain>>>,
+    /// The face seen along its axis beside each pole or apex ([`crate::poles`]).
+    pub(super) pole_views: OnceLock<Vec<crate::poles::PoleView>>,
     pub(super) bounds: OnceLock<Bounds>,
     pub(super) mass: OnceLock<super::mass::FaceMass>,
     // All potential holes, separately for projected and STEP boundaries.
@@ -893,7 +903,7 @@ impl Part {
     pub(super) fn repair_import_orientation(self) -> Self {
         let mut part = self.repair_import_senses();
         part.file_senses = part.faces.iter().map(|f| f.reversed).collect();
-        part
+        part.settle_balls()
     }
 
     fn repair_import_senses(mut self) -> Self {
@@ -1035,6 +1045,7 @@ impl Part {
                     loops: face.loops.clone(),
                     solid: face.solid,
                     pcurves: face.pcurves.clone(),
+                    rest_of_ball: face.rest_of_ball,
                 }
             })
             .collect();
@@ -1639,7 +1650,7 @@ impl Part {
         let direction = geom::unit(direction)?;
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
-        for point in self.face_extreme_points(face, &[direction], self.domain(face)) {
+        for point in self.face_extreme_points(face, &[direction], self.held_domain(face)) {
             let t = geom::dot(point, direction);
             if !t.is_finite() {
                 return None;
@@ -1652,7 +1663,7 @@ impl Part {
 
     fn compute_face_bounds(&self, face: usize) -> Bounds {
         let mut b = Bounds::empty();
-        for p in self.face_extreme_points(face, &AXES, self.domain(face)) {
+        for p in self.face_extreme_points(face, &AXES, self.held_domain(face)) {
             b.add(p);
         }
         b
@@ -1807,15 +1818,22 @@ impl Part {
                 // The grid undercuts an interior bulge (cgb207 face 22, 3.1e-5 short): refine
                 // the best grid point along each direction within a grid step.
                 let step = ((u1 - u0) / n as f64, (v1 - v0) / n as f64);
+                let spans = self.face_closed_spans(face);
+                let round = (spans.0.is_finite(), spans.1.is_finite());
                 for d in dirs.iter().flat_map(|&d| [d, geom::scale(d, -1.0)]) {
                     let along = |&(u, v): &(f64, f64)| geom::dot(f.surface.value(u, v), d);
                     let Some(best) = held.iter().max_by(|a, b| along(a).total_cmp(&along(b)))
                     else {
                         continue;
                     };
-                    let (u, v) = surface.extreme_near(*best, step, d);
-                    if holds(domain, u, v, h) {
-                        out.push(f.surface.value(u, v));
+                    // Across the seam too, where the surface closes: the face can go on there
+                    // (#951), or end before it.
+                    let across = (round != (false, false)).then_some(round);
+                    for round in [Some((false, false)), across].into_iter().flatten() {
+                        let (u, v) = surface.extreme_near(*best, step, d, round);
+                        if holds(domain, u, v, h) {
+                            out.push(f.surface.value(u, v));
+                        }
                     }
                 }
             }
@@ -1830,7 +1848,7 @@ impl Part {
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
         for &face in faces {
-            for p in self.face_extreme_points(face, &[d], self.domain(face)) {
+            for p in self.face_extreme_points(face, &[d], self.held_domain(face)) {
                 let s = geom::dot(p, d);
                 lo = lo.min(s);
                 hi = hi.max(s);
